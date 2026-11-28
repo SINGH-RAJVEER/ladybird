@@ -129,6 +129,7 @@ public:
     void did_pick_color(Optional<Color> picked_color, ColorPickerUpdateState state);
     void did_pick_date(Optional<Utf16String> picked_value);
     bool has_date_picker() const;
+    void show_the_picker_if_applicable();
     bool handle_date_time_field_key(UIEvents::KeyCode, u32 modifiers, u32 code_point);
     bool handle_range_key(UIEvents::KeyCode, u32 modifiers);
     void start_slider_drag(CSSPixelPoint viewport_position);
@@ -337,9 +338,6 @@ private:
     virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const override;
     virtual EventResult handle_return_key(Utf16FlyString const& ui_input_type) override;
 
-    // ^DOM::Node
-    virtual bool is_html_input_element() const final { return true; }
-
     // ^DOM::EventTarget
     virtual void did_lose_focus() override;
     virtual void did_receive_focus() override;
@@ -531,12 +529,5 @@ private:
     bool is_number_mismatching_step(double number) const;
     bool is_in_same_radio_button_group_as(HTML::HTMLInputElement const&) const;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLInputElement>() const { return is_html_input_element(); }
 
 }
