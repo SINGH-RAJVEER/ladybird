@@ -61,7 +61,6 @@ class ElementResizeAction;
 class EventHandler;
 class MiddleButtonScrollHandler;
 class InputEventsTarget;
-class LoadRequest;
 class Page;
 class PageClient;
 class Resource;
@@ -171,6 +170,8 @@ enum class XMLHttpRequestResponseType : u8;
 
 namespace Web::MediaCapture {
 
+class CanvasCaptureMediaStreamTrack;
+class CanvasCaptureSource;
 class MediaStream;
 class MediaStreamTrack;
 
@@ -474,7 +475,6 @@ class DOMImplementation;
 class DOMTokenList;
 class EditingHostManager;
 class Element;
-class ElementByIdMap;
 class Event;
 class EventHandler;
 class EventTarget;
@@ -496,10 +496,8 @@ class ProcessingInstruction;
 class PseudoElement;
 class QuerySelectorResultCache;
 class Range;
-class RegisteredObserver;
 class SelectorQuery;
 class ShadowRoot;
-class SlotRegistry;
 class SlottableMixin;
 class StaticNodeList;
 class StaticRange;

@@ -1843,6 +1843,7 @@ name = "ladybird_webrtc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "audiopus",
  "base64",
  "bytes",
@@ -2251,6 +2252,7 @@ dependencies = [
  "ladybird_allocator",
  "libcompositing_rust",
  "libcompress_rust",
+ "libgc_api",
  "libgfx_rust",
  "libipc_rust",
  "liburl_rust",
