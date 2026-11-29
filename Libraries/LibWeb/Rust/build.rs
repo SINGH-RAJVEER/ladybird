@@ -2976,6 +2976,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("RareDataField", "void*"),
         ("StyleNodeField", "Web::CSS::StyleNodeID"),
         ("TreeScopeField", "Web::CSS::TreeScopeID"),
+        ("StyleEngineHostField", "Web::Layout::RustFFI::DocumentHost*"),
         ("CppNodeFlags", "Web::DOM::CppNodeFlags"),
         ("QualifiedNameField", "Web::DOM::QualifiedName"),
         ("QualifiedNameImpl", "Web::DOM::QualifiedName::Impl"),
@@ -2985,8 +2986,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("StringField", "AK::Utf16String"),
         ("FlyStringField", "AK::Utf16FlyString"),
         ("MoveScope", "Web::DOM::MoveScope"),
-        ("CloneScope", "Web::DOM::CloneScope"),
-        ("TrustedTypesScope", "Web::DOM::TrustedTypesScope"),
+        // NB: Rust hands the registry back to C++, which alone names it.
+        ("FallbackRegistry", "Web::HTML::CustomElementRegistry*"),
         ("RangeCell", "Web::DOM::AbstractRange"),
         ("NodeIteratorCell", "Web::DOM::NodeIterator"),
         ("TreeWalkerCell", "Web::DOM::TreeWalker"),
@@ -3004,7 +3005,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .insert(rust_name.to_string(), cpp_name.to_string());
     }
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class NodeIterator; class ShadowRoot; class TreeWalker; struct CloneScope; struct MoveScope; struct TrustedTypesScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class Window; }",
+        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class NodeIterator; class ShadowRoot; class TreeWalker; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -3456,7 +3457,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "MiscLayoutValues".to_string(),
         "MiscInteractionValues".to_string(),
         "FontValues".to_string(),
-        "FontCascadeListHandle".to_string(),
         "FrozenFontListRef".to_string(),
         "FfiFontGroupBuildInputs".to_string(),
         "TextResetValues".to_string(),
