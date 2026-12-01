@@ -46,7 +46,6 @@ set(SOURCES
     CSS/ComputedValues.cpp
     CSS/RustDeclarationBlock.cpp
     CSS/RustDescriptorBlock.cpp
-    CSS/ContainerQuery.cpp
     CSS/CountersSet.cpp
     CSS/CustomPropertyRegistration.cpp
     CSS/CSS.cpp
@@ -78,7 +77,6 @@ set(SOURCES
     CSS/FontFaceSet.cpp
     CSS/Frequency.cpp
     CSS/HighlightRegistry.cpp
-    CSS/HypotheticalElement.cpp
     CSS/Invalidation/AdoptedStyleSheetInvalidator.cpp
     CSS/Invalidation/AttributeInvalidator.cpp
     CSS/Invalidation/CustomElementInvalidator.cpp
@@ -94,18 +92,14 @@ set(SOURCES
     CSS/LengthBox.cpp
     CSS/MediaList.cpp
     CSS/MediaQueryList.cpp
-    CSS/Number.cpp
     CSS/NumericType.cpp
     CSS/Parser/ErrorReporter.cpp
     CSS/Parser/Helpers.cpp
     CSS/Parser/Parser.cpp
-    CSS/Parser/RustQueryParsing.cpp
     CSS/Parser/RustValueParsing.cpp
     CSS/Parser/RustSyntaxParsing.cpp
     CSS/Parser/RuleContext.cpp
     CSS/Parser/SelectorParsing.cpp
-    CSS/Percentage.cpp
-    CSS/Ratio.cpp
     CSS/Resolution.cpp
     CSS/ResolvedTransform.cpp
     CSS/Screen.cpp
@@ -135,32 +129,22 @@ set(SOURCES
     CSS/StyleValues/ContentStyleValue.cpp
     CSS/StyleValues/CounterDefinitionsStyleValue.cpp
     CSS/StyleValues/CursorStyleValue.cpp
-    CSS/StyleValues/CustomIdentStyleValue.cpp
-    CSS/StyleValues/DimensionStyleValue.cpp
-    CSS/StyleValues/DisplayStyleValue.cpp
     CSS/StyleValues/FilterStyleValue.cpp
-    CSS/StyleValues/FunctionStyleValue.cpp
     CSS/StyleValues/FontSourceStyleValue.cpp
     CSS/StyleValues/FontStyleStyleValue.cpp
     CSS/StyleValues/ImageSetStyleValue.cpp
     CSS/StyleValues/ImageStyleValue.cpp
-    CSS/StyleValues/IntegerStyleValue.cpp
     CSS/StyleValues/KeywordStyleValue.cpp
     CSS/StyleValues/LengthStyleValue.cpp
-    CSS/StyleValues/NumberStyleValue.cpp
-    CSS/StyleValues/OpacityValueStyleValue.cpp
     CSS/StyleValues/ShadowStyleValue.cpp
     CSS/StyleValues/ShorthandStyleValue.cpp
     CSS/StyleValues/StyleValue.cpp
     CSS/StyleValues/StyleValueList.cpp
-    CSS/StyleValues/TransformationStyleValue.cpp
-    CSS/StyleValues/UnresolvedStyleValue.cpp
     CSS/Supports.cpp
     CSS/SyntaxHighlighter/SyntaxHighlighter.cpp
     CSS/Time.cpp
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
-    CSS/ValueType.cpp
     CSS/VisualViewport.cpp
     DOM/AbortController.cpp
     DOM/AbortSignal.cpp
@@ -323,8 +307,6 @@ set(SOURCES
     HTML/CanvasRenderingContext2D.cpp
     HTML/CheckUnloadingCanceledState.cpp
     HTML/CloseEvent.cpp
-    HTML/CloseWatcher.cpp
-    HTML/CloseWatcherManager.cpp
     HTML/CommandEvent.cpp
     HTML/CORSSettingAttribute.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
@@ -336,7 +318,6 @@ set(SOURCES
     HTML/CustomElements/CustomElementReactions.cpp
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/CustomElements/CustomStateSet.cpp
-    HTML/Dates.cpp
     HTML/DecodedImageData.cpp
     HTML/DedicatedWorkerGlobalScope.cpp
     HTML/DocumentState.cpp
@@ -367,13 +348,10 @@ set(SOURCES
     HTML/HistoryExecutor.cpp
     HTML/HTMLAllCollection.cpp
     HTML/HTMLCanvasElement.cpp
-    HTML/HTMLDataListElement.cpp
-    HTML/HTMLDialogElement.cpp
     HTML/HTMLDocument.cpp
     HTML/HTMLElement.cpp
     HTML/HTMLEmbedElement.cpp
     HTML/HTMLFormControlsCollection.cpp
-    HTML/HTMLFormElement.cpp
     HTML/HTMLFrameElement.cpp
     HTML/HTMLHtmlElement.cpp
     HTML/HTMLIFrameElement.cpp
@@ -385,12 +363,10 @@ set(SOURCES
     HTML/HTMLMediaElement.cpp
     HTML/MediaControls.cpp
     HTML/HTMLObjectElement.cpp
-    HTML/HTMLOptionElement.cpp
     HTML/HTMLOptionsCollection.cpp
     HTML/HTMLOrSVGOrMathMLElement.cpp
     HTML/HTMLOrSVGScriptElement.cpp
     HTML/HTMLScriptElement.cpp
-    HTML/HTMLSelectedContentElement.cpp
     HTML/HTMLSelectElement.cpp
     HTML/HTMLSourceElement.cpp
     HTML/HTMLStyleElement.cpp
@@ -947,11 +923,14 @@ sync_rust_crate_ffi_headers(
         HTML/HTMLButtonElement.h
         HTML/HTMLDListElement.h
         HTML/HTMLDataElement.h
+        HTML/HTMLDataListElement.h
         HTML/HTMLDetailsElement.h
+        HTML/HTMLDialogElement.h
         HTML/HTMLDirectoryElement.h
         HTML/HTMLDivElement.h
         HTML/HTMLFieldSetElement.h
         HTML/HTMLFontElement.h
+        HTML/HTMLFormElement.h
         HTML/HTMLFrameSetElement.h
         HTML/HTMLHRElement.h
         HTML/HTMLHeadElement.h
@@ -967,6 +946,7 @@ sync_rust_crate_ffi_headers(
         HTML/HTMLModElement.h
         HTML/HTMLOListElement.h
         HTML/HTMLOptGroupElement.h
+        HTML/HTMLOptionElement.h
         HTML/HTMLOutputElement.h
         HTML/HTMLParagraphElement.h
         HTML/HTMLParamElement.h
@@ -974,6 +954,7 @@ sync_rust_crate_ffi_headers(
         HTML/HTMLPreElement.h
         HTML/HTMLProgressElement.h
         HTML/HTMLQuoteElement.h
+        HTML/HTMLSelectedContentElement.h
         HTML/HTMLSlotElement.h
         HTML/HTMLSpanElement.h
         HTML/HTMLSummaryElement.h

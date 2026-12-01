@@ -34,7 +34,6 @@
 #include <LibWeb/Editing/Internal/Algorithms.h>
 #include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
-#include <LibWeb/HTML/CloseWatcherManager.h>
 #include <LibWeb/HTML/DragDataStore.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -44,7 +43,6 @@
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLButtonElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
-#include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -353,6 +351,15 @@ static bool parent_element_for_event_dispatch(Layout::Node& target_layout_node, 
     // NB: The document outlives every live row of its arena.
     VERIFY(arena.document());
     auto& document = *arena.document();
+
+    // NB: Text dispatches to its parent element in the flat tree, which has no box of its own when it is
+    //     `display: contents`. The walk below still finds the box the event coordinates are relative to.
+    GC::Ptr<DOM::Element> text_parent;
+    if (identity && CSS::style_node_is_text(identity.style_node())) {
+        if (auto text = identity.resolve(document))
+            text_parent = text->flat_tree_parent_element();
+    }
+
     while (layout_node && identity && !identity_names_element(identity)) {
         auto row_identity = layout_node->is_anonymous() ? DOM::NodeIdentity {} : layout_node->dom_node_identity();
         if (row_identity && row_identity != identity) {
@@ -363,7 +370,10 @@ static bool parent_element_for_event_dispatch(Layout::Node& target_layout_node, 
             break;
         layout_node = layout_node->parent();
     }
-    node = identity.resolve(document);
+    if (text_parent)
+        node = text_parent;
+    else
+        node = identity.resolve(document);
     return node && layout_node;
 }
 
@@ -750,7 +760,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
     }
 
     ArmedScopeGuard clear_cursor = [&] {
-        update_cursor(read, nullptr, nullptr, nullptr);
+        update_cursor(read, nullptr, nullptr, nullptr, nullptr);
     };
 
     if (target.has_value()) {
@@ -799,7 +809,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
         bool found_parent_element = parent_element_for_event_dispatch(*target_layout_node, node, layout_node);
 
         if (found_parent_element) {
-            update_cursor(read, target_layout_node, *node, chrome_widget, hit_text_fragment);
+            update_cursor(read, target_layout_node, *node, layout_node, chrome_widget, hit_text_fragment);
             clear_cursor.disarm();
 
             auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
@@ -1420,7 +1430,7 @@ EventResult EventHandler::handle_mouseleave()
     if (!has_committed_root_box())
         return EventResult::Dropped;
 
-    update_cursor(read, nullptr, nullptr, nullptr);
+    update_cursor(read, nullptr, nullptr, nullptr, nullptr);
     m_last_known_mouse_visual_viewport_position.clear();
     update_nested_navigable_under_pointer(nullptr);
 
@@ -1606,7 +1616,7 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
         bool const events_go_to_an_element = parent_element_for_event_dispatch(*target_layout_node, node, layout_node);
         if (hit_node_is_hovered) {
             if (events_go_to_an_element)
-                update_cursor(read, target_layout_node, *node, target->chrome_widget, target->is_text_fragment);
+                update_cursor(read, target_layout_node, *node, layout_node, target->chrome_widget, target->is_text_fragment);
             return false;
         }
         bool const full_update_would_hit_test_and_find_what_the_mouse_hovers_again = events_go_to_an_element
@@ -1617,7 +1627,7 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
             && !m_nested_navigable_under_pointer;
         if (full_update_would_hit_test_and_find_what_the_mouse_hovers_again) {
             if (!m_navigable->leave_hover_update_to_end_of_user_scroll()) {
-                update_cursor(read, target_layout_node, *node, target->chrome_widget, target->is_text_fragment);
+                update_cursor(read, target_layout_node, *node, layout_node, target->chrome_widget, target->is_text_fragment);
                 report_hovered_link_to_client(node);
             }
             return false;
@@ -1690,7 +1700,7 @@ void EventHandler::update_hover_after_scroll(HoverUpdateCause cause, CSSPixelPoi
     }
 
     ArmedScopeGuard clear_hover = [&] {
-        update_cursor(read, nullptr, nullptr, nullptr);
+        update_cursor(read, nullptr, nullptr, nullptr, nullptr);
         track_the_effective_position_of_the_legacy_mouse_pointer(nullptr);
     };
 
@@ -1731,7 +1741,7 @@ void EventHandler::update_hover_after_scroll(HoverUpdateCause cause, CSSPixelPoi
     if (!parent_element_for_event_dispatch(*target_layout_node, node, layout_node))
         return;
 
-    update_cursor(read, target_layout_node, *node, chrome_widget, hit_text_fragment);
+    update_cursor(read, target_layout_node, *node, layout_node, chrome_widget, hit_text_fragment);
 
     auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
     track_the_effective_position_of_the_legacy_mouse_pointer(node, DOM::HoverEventData {
@@ -1855,21 +1865,24 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
         target = scroll_target->layout_node(read);
     if (!target)
         return snapshot;
-    // The compositor starts a key scroll at the first box a wheel can scroll. If a box around the target keeps the
-    // scrolls of keys to itself, the keys are scrolled by here, where every box in the chain is seen.
-    for (auto delta : { Gfx::FloatPoint { 1, 0 }, Gfx::FloatPoint { 0, 1 } }) {
-        auto const* box_ending_scroll_chain = Painting::box_ending_scroll_chain(*target, delta.x(), delta.y());
-        if (!box_ending_scroll_chain || box_ending_scroll_chain->is_viewport())
-            continue;
-        auto wheel_scrollable_axes = Painting::wheel_scrollable_axes(*box_ending_scroll_chain);
-        if (!wheel_scrollable_axes.horizontal && !wheel_scrollable_axes.vertical)
+    Layout::Node* scrolling_box = target;
+    if (!target->is_viewport()) {
+        // The compositor starts a key scroll at the first box a wheel can scroll. If a box around the target keeps the
+        // scrolls of keys to itself, the keys are scrolled by here, where every box in the chain is seen.
+        for (auto delta : { Gfx::FloatPoint { 1, 0 }, Gfx::FloatPoint { 0, 1 } }) {
+            auto const* box_ending_scroll_chain = Painting::box_ending_scroll_chain(*target, delta.x(), delta.y());
+            if (!box_ending_scroll_chain || box_ending_scroll_chain->is_viewport())
+                continue;
+            auto wheel_scrollable_axes = Painting::wheel_scrollable_axes(*box_ending_scroll_chain);
+            if (!wheel_scrollable_axes.horizontal && !wheel_scrollable_axes.vertical)
+                return snapshot;
+        }
+        scrolling_box = Painting::first_wheel_scrollable_box_in_containing_block_chain(*target);
+        if (!scrolling_box)
+            scrolling_box = document->layout_node(read);
+        if (!scrolling_box)
             return snapshot;
     }
-    auto* scrolling_box = Painting::first_wheel_scrollable_box_in_containing_block_chain(*target);
-    if (!scrolling_box)
-        scrolling_box = document->layout_node(read);
-    if (!scrolling_box)
-        return snapshot;
     snapshot.state = {
         .target = Painting::async_scroll_node_stable_id(*scrolling_box),
         .page_scroll_distance = static_cast<float>(page_scroll_distance_for_key_input() * document->page().client().device_pixels_per_css_pixel()),
@@ -2093,7 +2106,8 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
     GC::Root<DOM::Document> native_command_document;
     if (native_editing_binding_resolved)
         native_command_document = m_navigable->active_document();
-    GC::Ptr<DOM::Node> focused_area_before_keydown = m_navigable->active_document()->focused_area();
+    auto document_before_keydown = m_navigable->active_document();
+    GC::Ptr<DOM::Node> focused_area_before_keydown = document_before_keydown->focused_area();
     GC::Ptr<HTML::Navigable> focused_navigable_before_keydown = m_navigable->page().focused_navigable();
     auto dispatch_result = fire_keyboard_event(UIEvents::EventNames::keydown, m_navigable, key, modifiers, code_point, repeat, {}, physical_key);
     if (dispatch_result != EventResult::Accepted) {
@@ -2108,6 +2122,12 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
     // INTEROP: When keydown moves focus to another navigable, the key fires no keypress and has no default action.
     if (m_navigable->page().focused_navigable() != focused_navigable_before_keydown)
         return EventResult::Handled;
+
+    if (key == UIEvents::Key_Menu) {
+        if (!repeat && m_navigable->active_document() == document_before_keydown && document_before_keydown->is_fully_active())
+            show_keyboard_context_menu(*document_before_keydown, modifiers);
+        return EventResult::Handled;
+    }
 
     // INTEROP: Space opens the picker of a date or time input on keydown, so it fires no keypress.
     if (key == UIEvents::Key_Space && !(modifiers & (UIEvents::Mod_Ctrl | UIEvents::Mod_Alt | UIEvents::Mod_Super))) {
@@ -2192,7 +2212,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
         }
 
         // 7. Let closedSomething be the result of processing close watchers on document's relevant global object.
-        auto closed_something = document->window()->close_watcher_manager()->process_close_watchers();
+        auto closed_something = DOM::RustFFI::rust_html_process_close_watchers(document->window().ptr());
 
         // 8. If closedSomething is true, then return.
         if (closed_something)
@@ -4193,7 +4213,7 @@ static HTML::HTMLImageElement* image_beneath_overlays(Layout::BegunRead const& r
     return image;
 }
 
-// https://w3c.github.io/uievents/#maybe-show-context-menu
+// https://w3c.github.io/pointerevents/#maybe-show-context-menu
 void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position, CSSPixelPoint viewport_position, unsigned buttons, unsigned modifiers)
 {
     // AD-HOC: Allow the user to bypass custom context menus by holding shift, like Firefox.
@@ -4215,33 +4235,44 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
     //         context menu is open.
     clear_mousedown_tracking();
 
-    GC::Ref<DOM::Document> document = *m_navigable->active_document();
+    show_context_menu(node, viewport_position, modifiers, coordinates);
+}
+
+void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint viewport_position, unsigned modifiers, Optional<MouseEventCoordinates const&> mouse_coordinates)
+{
+    auto document = m_navigable->active_document();
+    if (!document)
+        return;
 
     // NB: Event dispatches above may have run JS that invalidated layout.
     Layout::ForcedReadScope read { *document };
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerShowContextMenu);
 
-    // AD-HOC: Retarget the user-agent context menu now that layout has potentially changed.
-    //
-    //         We also prioritize the layout node's DOM node. This gives us the parent of a text fragment instead of
-    //         the containing block. It also gives us the <img> element instead of an associated <map> element that
-    //         other events target, matching how Chromium and WebKit behave.
-    //
-    //         Firefox does not do this retargeting, and also opts not to target an <img> element when the cursor is
-    //         above a <map> element.
-    auto hit = document->hit_test(read, coordinates.visual_viewport_position);
-    if (!hit.has_value())
-        return;
-    auto* hit_layout_node = hit->layout_node(read);
-    if (!hit_layout_node)
-        return;
-    GC::Ref<DOM::Node> node_under_pointer = *hit->dom_node();
-    GC::Ref<DOM::Node> node_of_box_under_pointer = node_under_pointer;
-    if (auto* dom_node = hit_layout_node->dom_node())
-        node_of_box_under_pointer = *dom_node;
-    else if (!is<DOM::Element>(*node_under_pointer)) {
-        if (auto* parent_element = node_under_pointer->parent_or_shadow_host_element())
-            node_of_box_under_pointer = *parent_element;
+    auto context_menu_node = target;
+
+    if (mouse_coordinates.has_value()) {
+        // AD-HOC: Retarget the user-agent context menu now that layout has potentially changed.
+        //
+        //         We also prioritize the layout node's DOM node. This gives us the parent of a text fragment instead of
+        //         the containing block. It also gives us the <img> element instead of an associated <map> element that
+        //         other events target, matching how Chromium and WebKit behave.
+        //
+        //         Firefox does not do this retargeting, and also opts not to target an <img> element when the cursor is
+        //         above a <map> element.
+        auto hit = document->hit_test(read, mouse_coordinates->visual_viewport_position);
+        if (!hit.has_value())
+            return;
+        auto* hit_layout_node = hit->layout_node(read);
+        if (!hit_layout_node)
+            return;
+        target = *hit->dom_node();
+        context_menu_node = target;
+        if (auto* dom_node = hit_layout_node->dom_node())
+            context_menu_node = *dom_node;
+        else if (!is<DOM::Element>(*target)) {
+            if (auto* parent_element = target->parent_or_shadow_host_element())
+                context_menu_node = *parent_element;
+        }
     }
 
     auto local_root_id = m_navigable->local_root()->id();
@@ -4252,7 +4283,7 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
             return nullptr;
 
         auto range = selection->range();
-        if (!range || !range_contains_viewport_position(*range, coordinates.viewport_position))
+        if (!range || (mouse_coordinates.has_value() && !range_contains_viewport_position(*range, mouse_coordinates->viewport_position)))
             return nullptr;
         return range;
     };
@@ -4269,7 +4300,6 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
     // AD-HOC: Skip up the tree to the first ancestor that is not a UA shadow DOM node, and use its context menu.
     //         Media elements' controls' shadow DOM nodes should not have their own context menu, but rather
     //         activate their parent media element's menu.
-    auto context_menu_node = node_of_box_under_pointer;
     while (auto shadow_root = context_menu_node->containing_shadow_root()) {
         if (!shadow_root->is_user_agent_internal())
             break;
@@ -4277,7 +4307,7 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
         context_menu_node = *shadow_root->host();
     }
 
-    auto const* link = node_under_pointer->enclosing_link_element();
+    auto const* link = target->enclosing_link_element();
     Optional<URL::URL> link_url;
     if (link)
         link_url = document->encoding_parse_url(link->hyperlink_href());
@@ -4287,8 +4317,8 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
     if (image_element && image_element->current_src().is_empty())
         image_element = nullptr;
     // NB: Selected text keeps its menu too, wherever it is and whatever it spans.
-    if (!image_element && !has_own_context_menu(*context_menu_node) && !selected_range_at_context_menu_position())
-        image_element = image_beneath_overlays(read, document, coordinates.visual_viewport_position);
+    if (mouse_coordinates.has_value() && !image_element && !has_own_context_menu(*context_menu_node) && !selected_range_at_context_menu_position())
+        image_element = image_beneath_overlays(read, *document, mouse_coordinates->visual_viewport_position);
 
     Optional<URL::URL> image_url;
     if (image_element)
@@ -4316,7 +4346,8 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
         m_navigable->page().client().page_did_request_image_context_menu(local_root_id, page_viewport_position, move(navigation), "", modifiers, bitmap, move(link_navigation), move(image_mime_type));
     } else if (link) {
         // A selected range is only offered when the click lands within it.
-        (void)select_context_menu_text(read, document, coordinates, link);
+        if (mouse_coordinates.has_value())
+            (void)select_context_menu_text(read, *document, *mouse_coordinates, link);
         if (link_url.has_value()) {
             auto const& element = *link;
             auto navigation = HTML::prepare_navigation_from_document(*document, link_url.release_value(), element.hyperlink_referrer_policy());
@@ -4352,9 +4383,12 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Media, .target = media_element, .position = page_viewport_position, .media = menu });
         m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, page_viewport_position, "", modifiers, menu, move(navigation));
     } else {
-        auto misspelling = select_context_menu_misspelling(read, document, coordinates);
-        if (!misspelling.has_value())
-            select_context_menu_text(read, document, coordinates);
+        Optional<Editing::ContextMenuMisspelling> misspelling;
+        if (mouse_coordinates.has_value()) {
+            misspelling = select_context_menu_misspelling(read, *document, *mouse_coordinates);
+            if (!misspelling.has_value())
+                select_context_menu_text(read, *document, *mouse_coordinates);
+        }
         Optional<Utf16String> misspelled_word;
         if (misspelling.has_value())
             misspelled_word = misspelling->word;
@@ -4364,6 +4398,40 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Page, .target = context_menu_node, .position = page_viewport_position });
         m_navigable->page().client().page_did_request_context_menu(local_root_id, page_viewport_position, for_input_events_target, move(misspelled_word), selected_text_range_at_context_menu_position());
     }
+}
+
+void EventHandler::show_keyboard_context_menu(DOM::Document& document, unsigned modifiers)
+{
+    auto* element = as_if<DOM::Element>(document.focused_area().ptr());
+    if (!element)
+        element = document.body();
+    if (!element)
+        element = document.document_element();
+    if (!element)
+        return;
+
+    // https://w3c.github.io/pointerevents/#maybe-show-context-menu
+    if (!HTML::HTMLElement::fire_a_synthetic_pointer_event(UIEvents::EventNames::contextmenu, *element, HTML::HTMLElement::NotTrusted::No, modifiers))
+        return;
+    if (!element->is_connected() || &element->document() != &document || m_navigable->active_document().ptr() != &document || !document.is_fully_active())
+        return;
+
+    auto const& visual_viewport = *document.visual_viewport();
+    auto position = visual_viewport.offset();
+
+    if (document.focused_area().ptr() == element) {
+        CSSPixelSize viewport_size {
+            CSSPixels::nearest_value_for(visual_viewport.width()),
+            CSSPixels::nearest_value_for(visual_viewport.height()),
+        };
+
+        CSSPixelRect viewport_rect { position, viewport_size };
+
+        if (auto visible_element_rect = element->get_bounding_client_rect().intersected(viewport_rect); !visible_element_rect.is_empty())
+            position = visible_element_rect.bottom_left();
+    }
+
+    show_context_menu(*element, position, modifiers);
 }
 
 static bool is_middle_click_paste_target(DOM::Node const& node)
@@ -5854,13 +5922,15 @@ void EventHandler::release_pointer_capture_implicitly(Layout::BegunRead const& r
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#run-light-dismiss-activities
 static void light_dismiss_activities(UIEvents::PointerEvent const& event, GC::Ref<DOM::Node> const target)
 {
-    // To run light dismiss activities, given a PointerEvent event:
-
-    // 1. Run light dismiss open popovers with event.
-    HTML::HTMLElement::light_dismiss_open_popovers(event, target);
-
-    // 2. Run light dismiss open dialogs with event.
-    HTML::HTMLDialogElement::light_dismiss_open_dialogs(event, target);
+    // NB: libweb_rust runs light dismiss activities, see Rust/src/html/dialog.rs. The event's target is not set yet, so
+    //     it is passed instead.
+    VERIFY(event.is_trusted());
+    auto event_type = DOM::RustFFI::LightDismissEventType::Other;
+    if (event.type() == UIEvents::EventNames::pointerdown)
+        event_type = DOM::RustFFI::LightDismissEventType::PointerDown;
+    else if (event.type() == UIEvents::EventNames::pointerup)
+        event_type = DOM::RustFFI::LightDismissEventType::PointerUp;
+    DOM::RustFFI::rust_html_run_light_dismiss_activities(target.ptr(), event_type, event.client_x(), event.client_y());
 }
 
 static void set_node_and_ancestors_being_activated(GC::Ptr<DOM::Node> node, bool activated)
@@ -6216,7 +6286,7 @@ static Gfx::Cursor resolve_cursor(Layout::NodeWithStyle const& layout_node, Layo
 }
 
 void EventHandler::update_cursor(Layout::BegunRead const& read, Layout::Node const* layout_node, GC::Ptr<DOM::Node> host_element,
-    RefPtr<Painting::ChromeWidget> chrome_widget, bool hit_text_fragment)
+    Layout::Node const* dispatch_layout_node, RefPtr<Painting::ChromeWidget> chrome_widget, bool hit_text_fragment)
 {
     // AD-HOC: Update the cursor image based on the CSS rules before the steps terminate if the target hasn't changed.
     auto cursor = [&] -> Gfx::Cursor {
@@ -6226,7 +6296,11 @@ void EventHandler::update_cursor(Layout::BegunRead const& read, Layout::Node con
         }
 
         if (layout_node) {
-            auto* host_layout_node = host_element ? host_element->layout_node(read) : nullptr;
+            Layout::Node const* host_layout_node = host_element ? host_element->layout_node(read) : nullptr;
+            // NB: Text dispatches to its parent element in the flat tree, which has no box of its own when it is
+            //     `display: contents`. The cursor over the text then resolves against the box the text is in.
+            if (!host_layout_node && hit_text_fragment)
+                host_layout_node = dispatch_layout_node;
             auto const& node_with_style = as<Layout::NodeWithStyle>(*layout_node);
             auto const* cursor_values_owner = &node_with_style;
             auto cursor_data = cursor_values_owner->cursor();

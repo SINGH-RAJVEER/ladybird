@@ -8,8 +8,9 @@
 //! target attributes of buttons, https://html.spec.whatwg.org/multipage/popover.html#the-popover-target-attributes
 //!
 //! A button element keeps its type attribute state as the class state of its core, see dom/element_core.rs, and its
-//! explicitly set attr-elements in its rare extras, see attr_associated.rs. The popover algorithms, the form
-//! submission and reset, and the command event stay in C++, which the activation behavior reaches through hooks.
+//! explicitly set attr-elements in its rare extras, see attr_associated.rs. The popover algorithms are in popover.rs.
+//! The form submission and reset, and the command event stay in C++, which the activation behavior reaches through
+//! hooks.
 
 use ak::Utf16StringUnits;
 
@@ -24,8 +25,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
-use crate::dom::hooks::CommandStep;
-use crate::dom::hooks::PopoverStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -36,10 +35,12 @@ use crate::dom::strings::units_equal_ascii;
 use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::attr_associated::clear_explicitly_set_attr_element;
 use crate::html::attr_associated::get_the_attr_associated_element;
+use crate::html::dialog;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::submit_button_state_changed;
+use crate::html::popover;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
@@ -130,7 +131,7 @@ pub(crate) fn attribute_change_steps(
     // NB: The type, command and commandfor attributes decide whether the button is a submit button.
     submit_button_state_changed(main_thread, button);
     if let Some(form) = form_owner(button) {
-        hooks::default_button_state_maybe_changed(main_thread, form);
+        crate::html::form::default_button_state_maybe_changed(main_thread, form, None, false);
     }
 }
 
@@ -257,12 +258,7 @@ fn command_is(command: &ak::Utf16String, keyword: &str) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#determine-if-command-is-valid
-fn determine_if_a_command_is_valid_for_a_target(
-    main_thread: &mut MainThread<'_>,
-    command: &ak::Utf16String,
-    target: NodeRef,
-    source: NodeRef,
-) -> bool {
+fn determine_if_a_command_is_valid_for_a_target(command: &ak::Utf16String, target: NodeRef) -> bool {
     // 1. If command is in the Unknown state, then return false.
     if command.is_empty() {
         return false;
@@ -292,7 +288,8 @@ fn determine_if_a_command_is_valid_for_a_target(
 
     // 5. If this standard does not define is valid command steps for target's local name, then return false.
     // 6. Otherwise, return the result of running target's corresponding is valid command steps given command.
-    hooks::command_step(main_thread, target, source, command, CommandStep::IsValidCommand)
+    // NB: Only dialog elements have is valid command steps.
+    target.class_id() == NodeClassId::HTMLDialogElement && dialog::is_valid_command(command)
 }
 
 /// The activation behavior of button elements.
@@ -320,13 +317,19 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
         // 1. If element is a submit button, then submit element's form owner from element with userInvolvement set to
         //    event's user navigation involvement, and return.
         if is_submit_button(main_thread, element) {
-            hooks::submit_form(main_thread, form, element, event);
+            crate::html::form::submit_form(
+                main_thread,
+                form,
+                element,
+                false,
+                crate::html::form::user_navigation_involvement(event),
+            );
             return;
         }
 
         // 2. If element's type attribute is in the Reset Button state, then reset element's form owner, and return.
         if type_state(element) == BUTTON_TYPE_STATE_RESET {
-            hooks::reset_form(main_thread, form);
+            crate::html::form::reset_form(main_thread, form);
             return;
         }
 
@@ -346,7 +349,7 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
 
         // 2. If the result of determining if a command is valid for a target given command and target is false, then
         //    return.
-        if !determine_if_a_command_is_valid_for_a_target(main_thread, &command, target, element) {
+        if !determine_if_a_command_is_valid_for_a_target(&command, target) {
             return;
         }
 
@@ -356,7 +359,7 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
         // NOTE: DOM standard issue #1328 tracks how to better standardize associated event data in a way which makes
         //       sense on Events. Currently an event attribute initialized to a value cannot also have a getter, and so
         //       an internal slot (or map of additional fields) is required to properly specify this.
-        let continue_ = hooks::command_step(main_thread, target, element, &command, CommandStep::FireCommandEvent);
+        let continue_ = hooks::fire_command_event(main_thread, target, element, &command);
 
         // 4. If continue is false, then return.
         if !continue_ {
@@ -377,36 +380,34 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
         if command_is(&command, "hide-popover") {
             // 1. Let validity be the result of running check popover validity given target, true, and null. If this
             //    throws an exception, catch it, and let validity be false.
-            let validity =
-                hooks::popover_step(main_thread, target, PopoverStep::CheckValidityExpectingShowing, element);
+            let validity = popover::is_valid_popover(main_thread, target, true);
 
             // 2. If validity is true, then run the hide popover algorithm given target, true, true, false, and
             //    element.
             if validity {
-                hooks::popover_step(main_thread, target, PopoverStep::Hide, element);
+                popover::hide_popover_from(main_thread, target, element);
             }
         }
         // 8. Otherwise, if command is in the Toggle Popover state:
         else if command_is(&command, "toggle-popover") {
             // 1. Let validity be the result of running check popover validity given target, false, and null. If this
             //    throws an exception, catch it, and let validity be false.
-            let validity = hooks::popover_step(main_thread, target, PopoverStep::CheckValidityExpectingHidden, element);
+            let validity = popover::is_valid_popover(main_thread, target, false);
 
             // 2. If validity is true, then run the show popover algorithm given target, false, and element.
             if validity {
-                hooks::popover_step(main_thread, target, PopoverStep::Show, element);
+                popover::show_popover_from(main_thread, target, element);
             }
             // 3. Otherwise:
             else {
                 // 1. Let validity be the result of running check popover validity given target, true, and null. If
                 //    this throws an exception, catch it, and let validity be false.
-                let validity =
-                    hooks::popover_step(main_thread, target, PopoverStep::CheckValidityExpectingShowing, element);
+                let validity = popover::is_valid_popover(main_thread, target, true);
 
                 // 2. If validity is true, then run the hide popover algorithm given target, true, true, false, and
                 //    element.
                 if validity {
-                    hooks::popover_step(main_thread, target, PopoverStep::Hide, element);
+                    popover::hide_popover_from(main_thread, target, element);
                 }
             }
         }
@@ -414,17 +415,18 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
         else if command_is(&command, "show-popover") {
             // 1. Let validity be the result of running check popover validity given target, false, and null. If this
             //    throws an exception, catch it, and let validity be false.
-            let validity = hooks::popover_step(main_thread, target, PopoverStep::CheckValidityExpectingHidden, element);
+            let validity = popover::is_valid_popover(main_thread, target, false);
 
             // 2. If validity is true, then run the show popover algorithm given target, false, and element.
             if validity {
-                hooks::popover_step(main_thread, target, PopoverStep::Show, element);
+                popover::show_popover_from(main_thread, target, element);
             }
         }
         // 10. Otherwise, if this standard defines command steps for target's local name, then run the corresponding
         //     command steps given target, element, and command.
-        else {
-            hooks::command_step(main_thread, target, element, &command, CommandStep::RunCommandSteps);
+        // NB: Only dialog elements have command steps.
+        else if target.class_id() == NodeClassId::HTMLDialogElement {
+            dialog::command_steps(main_thread, target, element, &command);
         }
     }
     // 6. Otherwise, run the popover target attribute activation behavior given element and event's target.
@@ -522,7 +524,7 @@ pub(crate) fn popover_target_attribute_activation_behavior(
     let action = attribute(as_element(main_thread, node), "popovertargetaction").map(|value| value.units());
     let is_show_action = action.is_some_and(|action| equals_ignoring_case(action, "show"));
     let is_hide_action = action.is_some_and(|action| equals_ignoring_case(action, "hide"));
-    let is_showing = hooks::popover_step(main_thread, popover, PopoverStep::IsShowing, node);
+    let is_showing = popover::is_showing(popover);
     if is_show_action && is_showing {
         return;
     }
@@ -533,17 +535,17 @@ pub(crate) fn popover_target_attribute_activation_behavior(
     // 6. If popover's popover visibility state is showing, then run the hide popover algorithm given popover, true,
     //    true, false, and node.
     if is_showing {
-        hooks::popover_step(main_thread, popover, PopoverStep::Hide, node);
+        popover::hide_popover_from(main_thread, popover, node);
     }
     // 7. Otherwise:
     else {
         // 1. Let validity be the result of running check popover validity given popover, false, and null. If this
         //    throws an exception, catch it, and let validity be false.
-        let validity = hooks::popover_step(main_thread, popover, PopoverStep::CheckValidityExpectingHidden, node);
+        let validity = popover::is_valid_popover(main_thread, popover, false);
 
         // 2. If validity is true, then run show popover given popover, false, and node.
         if validity {
-            hooks::popover_step(main_thread, popover, PopoverStep::Show, node);
+            popover::show_popover_from(main_thread, popover, node);
         }
     }
 }

@@ -1177,6 +1177,68 @@ pub extern "C" fn style_engine_has_pending_transaction(host: &DocumentHost, read
     }
 }
 
+/// Whether the host's unpublished writes or pending engine transaction may affect any element in `chain` (an
+/// element and its inclusive ancestors up to the document root). Answers conservatively (`true`) whenever the
+/// document has `:has()` selectors, pending engine-side work, or unknown facts.
+///
+/// # Safety
+/// `host` must be a live document host, and `chain` must point at `chain_len` readable `u32` style node IDs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn style_engine_unpublished_writes_may_affect_chain(
+    host: &DocumentHost,
+    chain: *const u32,
+    chain_len: usize,
+) -> bool {
+    let Some((_, keys)) = host.known_relational_arrival_keys() else {
+        return true;
+    };
+    if keys.reached_by_any_arrival || !keys.names.is_empty() || !keys.states.is_empty() {
+        return true;
+    }
+    let Some(facts) = host.known_engine_facts() else {
+        return true;
+    };
+    if facts.has_pending_style_update {
+        return true;
+    }
+    let memo = host.engine_memo();
+    let unpublished = memo.unpublished.borrow();
+    if !unpublished.backing_elements.is_empty() || !unpublished.declarations.is_empty() {
+        return true;
+    }
+    // SAFETY: Guaranteed by the caller.
+    let chain = unsafe { borrow(chain, chain_len) };
+    memo.projection.borrow().unpublished_writes_may_affect_chain(chain)
+}
+
+/// Whether a selector read whether any of `nodes` is `:empty`, which an element arriving among its children can
+/// change. An element the engine does not know yet is taken to have been read.
+///
+/// # Safety
+/// `host` must be a live document host, and `nodes` must point at `count` readable `u32` style node IDs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn style_engine_any_element_read_emptiness(
+    host: &DocumentHost,
+    read: &BegunRead,
+    nodes: *const u32,
+    count: usize,
+) -> bool {
+    use super::pipeline::projection::StructuralFlags;
+    // SAFETY: Guaranteed by the caller.
+    let nodes = unsafe { borrow(nodes, count) };
+    with_engine(read, host, |engine| {
+        nodes.iter().any(|&node| {
+            StyleNodeID::from_raw(node).is_none_or(|node| {
+                engine
+                    .retained
+                    .projection
+                    .structural_flags(node)
+                    .contains(StructuralFlags::READ_EMPTINESS)
+            })
+        })
+    })
+}
+
 /// What an element's arrival has to carry to reach the anchor of a `:has()` argument, and where that is: the raw
 /// identities of the tags, IDs, classes and attribute names, and the states, any of which reaches one. The spans hold
 /// until the host next asks.
@@ -1246,17 +1308,21 @@ pub(crate) fn has_deferred_element_style_input(host: &DocumentHost, read: &Begun
 
 /// Whether a size container waits for layout to be evaluated, which the host knows without asking where it wrote
 /// nothing since its last job.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_size_containers_needing_evaluation_after_layout(
-    host: &DocumentHost,
-    read: &BegunRead,
-) -> bool {
+pub(crate) fn has_size_containers_needing_evaluation_after_layout(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
         Some(facts) => facts.has_size_containers_needing_evaluation_after_layout,
         None => with_engine(read, host, |engine| {
             engine.has_size_containers_needing_evaluation_after_layout()
         }),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_has_size_containers_needing_evaluation_after_layout(
+    host: &DocumentHost,
+    read: &BegunRead,
+) -> bool {
+    has_size_containers_needing_evaluation_after_layout(host, read)
 }
 
 type MemoSlot<T> = std::cell::Cell<(u64, T)>;

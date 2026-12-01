@@ -1,7 +1,9 @@
 set(SOURCES
     ContentSecurityPolicy/Directives/DirectiveOperations.cpp
     ContentSecurityPolicy/Directives/FetchIntegration.cpp
+    ContentSecurityPolicy/Directives/HTMLIntegration.cpp
     ContentSecurityPolicy/FetchIntegration.cpp
+    ContentSecurityPolicy/HTMLIntegration.cpp
     ContentSecurityPolicy/RequestViolation.cpp
     Fetch/Engine/FetchBodyDeliveryGate.cpp
     Fetch/Engine/FetchByteChannel.cpp
@@ -18,6 +20,7 @@ set(SOURCES
     Fetch/Fetching/NetworkObserverHooks.cpp
     Fetch/Fetching/PendingResponse.cpp
     Fetch/Fetching/RefCountedFlag.cpp
+    Fetch/Fetching/RequestHeaders.cpp
     Fetch/Infrastructure/FetchParams.cpp
     Fetch/Infrastructure/FetchTimingInfo.cpp
     Fetch/Infrastructure/HTTP.cpp
@@ -32,9 +35,11 @@ set(SOURCES
     Fetch/Infrastructure/NoSniffBlocking.cpp
     Fetch/Infrastructure/PortBlocking.cpp
     Fetch/Infrastructure/PreflightCache.cpp
+    HTML/PolicyContainerFromFetchResponse.cpp
     Loader/ContentBlocker.cpp
     Loader/GeneratedPagesLoader.cpp
     Loader/LoaderConfig.cpp
+    Loader/LocalResources.cpp
     MixedContent/AbstractOperations.cpp
     ReferrerPolicy/AbstractOperations.cpp
     SRI/IntegrityPolicy.cpp
