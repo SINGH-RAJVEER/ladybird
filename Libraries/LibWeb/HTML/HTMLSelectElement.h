@@ -66,31 +66,6 @@ public:
     // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
     virtual bool is_focusable() const override;
 
-    // ^FormAssociatedElement
-    virtual bool is_form_associated_element() const override { return true; }
-
-    // ^FormAssociatedElement
-    // https://html.spec.whatwg.org/multipage/forms.html#category-listed
-    virtual bool is_listed() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-submit
-    virtual bool is_submittable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
-    virtual bool is_resettable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
-    virtual bool is_autocapitalize_and_autocorrect_inheriting() const override { return true; }
-
-    // ^HTMLElement
-    // https://html.spec.whatwg.org/multipage/forms.html#category-label
-    virtual bool is_labelable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
-    // When the element renders as a list box, it is a devolvable widget [...]
-    // When the element renders as a drop-down box, it is a devolvable widget [...]
-    virtual bool is_devolvable_widget() const override { return true; }
-
     virtual void reset_algorithm() override;
 
     Utf16FlyString type() const;
@@ -100,11 +75,9 @@ public:
     virtual bool has_activation_behavior() const override;
     virtual void activation_behavior(DOM::Event const&) override;
 
-    virtual void form_associated_element_was_inserted() override;
+    virtual void inserted() override;
 
-    virtual bool is_presentational_hint(Utf16FlyString const&) const override;
-    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const override;
-    virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     void did_select_item(Optional<u32> const& id);
 

@@ -38,10 +38,7 @@ class HTMLImageElement final
 public:
     virtual ~HTMLImageElement() override;
 
-    // ^FormAssociatedElement
-    virtual bool is_form_associated_element() const override { return true; }
-
-    virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     Optional<Utf16String> alternative_text() const override
     {
@@ -76,6 +73,11 @@ public:
     void decode(GC::Ref<WebIDL::Promise>) const;
 
     GC::Ptr<HTMLMapElement> associated_map_element();
+
+    // The first img element in tree order that uses the image map the area element `area` belongs to, and matches the
+    // predicate.
+    static GC::Ptr<HTMLImageElement> first_associated_with_area(HTMLElement const& area, Function<bool(HTMLImageElement&)> const& predicate);
+    static void repaint_images_associated_with_area(HTMLElement const& area);
 
     virtual Optional<ARIA::Role> default_role() const override;
 
@@ -150,9 +152,6 @@ private:
     virtual void inserted() override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<DOM::Node> old_ancestor) override;
     virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
-
-    virtual bool is_presentational_hint(Utf16FlyString const&) const override;
-    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const override;
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element:dimension-attributes
     virtual bool supports_dimension_attributes() const override { return true; }

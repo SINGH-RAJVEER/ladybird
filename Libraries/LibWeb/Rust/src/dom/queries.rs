@@ -250,7 +250,7 @@ pub unsafe extern "C" fn rust_dom_shadow_including_root(node: &NodeCell) -> &Nod
 
 /// Whether `node` is a shadow-including inclusive descendant of `other`.
 /// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
-fn is_shadow_including_inclusive_descendant_of(node: NodeRef, other: NodeRef) -> bool {
+pub(crate) fn is_shadow_including_inclusive_descendant_of(node: NodeRef, other: NodeRef) -> bool {
     // A shadow-including inclusive descendant is an object or one of its shadow-including descendants.
     // https://dom.spec.whatwg.org/#concept-shadow-including-descendant
     // An object A is a shadow-including descendant of an object B, if A is a descendant of B, or A's root is a shadow
@@ -411,7 +411,9 @@ impl ConcatenatedUnits {
             Utf16StringUnits::Ascii(units) => self.latin1.extend_from_slice(units),
             Utf16StringUnits::Latin1(units) => {
                 self.latin1.extend_from_slice(units);
-                self.is_ascii = false;
+                // NB: The units are looked at rather than taken at their word: a part of a string that holds
+                //     non-ASCII code units may hold none of them.
+                self.is_ascii &= units.is_ascii();
             }
             Utf16StringUnits::Utf16(units) => {
                 let mut utf16 = Vec::with_capacity(self.latin1.len() + units.len());
@@ -496,6 +498,13 @@ pub(super) fn text_descendants(node: NodeRef) -> impl Iterator<Item = NodeRef> {
     })
 }
 
+/// https://dom.spec.whatwg.org/#concept-descendant-text-content
+pub(crate) fn descendant_text_content(main_thread: &MainThread<'_>, node: NodeRef) -> ak::Utf16String {
+    // The descendant text content of a node node is the concatenation of the data of all the Text node descendants of
+    // node, in tree order.
+    concatenated_data(main_thread, text_descendants(node))
+}
+
 /// The raw word of a reference to the descendant text content of the node, which passes to the caller.
 /// https://dom.spec.whatwg.org/#concept-descendant-text-content
 ///
@@ -508,9 +517,7 @@ pub unsafe extern "C" fn rust_dom_descendant_text_content(node: &NodeCell) -> us
     let main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
     let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    // The descendant text content of a node node is the concatenation of the data of all the Text node descendants of
-    // node, in tree order.
-    concatenated_data(&main_thread, text_descendants(node)).into_raw()
+    descendant_text_content(&main_thread, node).into_raw()
 }
 
 /// The raw word of a reference to the child text content of the node, which passes to the caller.
@@ -881,6 +888,12 @@ pub unsafe extern "C" fn rust_dom_is_before(node: &NodeCell, other: &NodeCell) -
     let main_thread = unsafe { main_thread() };
     // SAFETY: The nodes are live.
     let [node, other] = [node, other].map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
+    is_before(node, other)
+}
+
+/// Whether `node` is preceding `other`.
+/// https://dom.spec.whatwg.org/#concept-tree-preceding
+pub(crate) fn is_before(node: NodeRef, other: NodeRef) -> bool {
     // An object A is preceding an object B if A and B are in the same tree and A comes before B in tree order.
     node != other
         && compare_tree_positions(node, other, false, false)

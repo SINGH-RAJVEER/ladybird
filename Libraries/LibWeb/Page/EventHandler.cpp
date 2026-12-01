@@ -210,46 +210,6 @@ static Optional<Painting::CaretPosition> caret_position_from_editable_hit_node(L
     };
 }
 
-// A click on content outside a block-level editing host puts the caret before or after the host in its parent, rather
-// than inside it, as the caret position from the point does when it snaps to the host's nearest text. So the click
-// neither selects in the host nor focuses it. The caret goes before the host where it landed at the start of the
-// host's content, and after it otherwise. An inline editing host takes the caret, as on the line beside it.
-static Optional<Painting::CaretPosition> caret_position_beside_block_editing_host(Layout::BegunRead const& read, Painting::CaretPosition const& caret_position, DOM::Node& hit_node)
-{
-    auto boundary_node = caret_position.boundary_node();
-    if (!boundary_node || !boundary_node->is_editable_or_editing_host() || hit_node.is_editable_or_editing_host())
-        return {};
-    auto editing_host = boundary_node->is_editing_host() ? boundary_node : boundary_node->editing_host();
-    if (!editing_host || hit_node.is_inclusive_descendant_of(*editing_host))
-        return {};
-    auto const* editing_host_layout_node = as_if<Layout::NodeWithStyle>(editing_host->layout_node(read));
-    if (!editing_host_layout_node || editing_host_layout_node->display().is_inline_outside())
-        return {};
-    auto parent = editing_host->parent();
-    if (!parent)
-        return {};
-
-    auto first_leaf = first_editable_leaf_descendant(*editing_host);
-    bool const at_start = caret_position.boundary.offset == 0
-        && (boundary_node == editing_host || boundary_node == first_leaf);
-    auto offset = editing_host->index() + (at_start ? 0 : 1);
-
-    auto* arena = hit_node.document().layout_node_arena_if_created();
-    if (!arena)
-        return {};
-    auto* layout_node = DOM::NodeIdentity::of(*parent).bound_layout_node(read, *arena);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        layout_node = DOM::NodeIdentity::of(hit_node).bound_layout_node(read, *arena);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return {};
-
-    return Painting::CaretPosition {
-        .paintable = Painting::committed_row_slot(*layout_node),
-        .arena = *arena,
-        .boundary = { DOM::NodeIdentity::of(*parent), static_cast<WebIDL::UnsignedLong>(offset) },
-    };
-}
-
 static bool should_use_caret_position_from_editable_hit_node(Optional<Painting::CaretPosition> const& caret_position, DOM::Node& hit_node, DOM::Node& editing_host)
 {
     if (!hit_node.is_inclusive_descendant_of(editing_host))
@@ -414,7 +374,7 @@ static GC::Ptr<DOM::Element const> link_reached_by_click(DOM::Node const& click_
     auto const* link = click_target.enclosing_link_element();
     if (!link)
         return nullptr;
-    auto const& link_element = link->hyperlink_element_utils_element();
+    auto const& link_element = *link;
     for (DOM::Node const* ancestor = &click_target; ancestor; ancestor = ancestor->flat_tree_parent()) {
         if (ancestor == &link_element)
             return link_element;
@@ -2036,7 +1996,7 @@ bool EventHandler::is_handling_user_key_press_or_paste()
     return s_is_handling_user_key_press_or_paste;
 }
 
-EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved)
+EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, UIEvents::KeyCode physical_key)
 {
     TemporaryChange handling_user_key_press { s_is_handling_user_key_press_or_paste, true };
     if (!m_navigable->active_document())
@@ -2084,7 +2044,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
             // https://w3c.github.io/uievents/#determine-keydown-keyup-keyCode
             // If an Input Method Editor is processing key input and the event is keydown, return 229.
             static constexpr u32 input_method_key_code = 229;
-            fire_keyboard_event(UIEvents::EventNames::keydown, m_navigable, key, modifiers, code_point, repeat, input_method_key_code);
+            fire_keyboard_event(UIEvents::EventNames::keydown, m_navigable, key, modifiers, code_point, repeat, input_method_key_code, physical_key);
             if (m_navigable->active_document() != document || !document->is_fully_active() || document->active_input_events_target() != target)
                 return EventResult::Handled;
 
@@ -2135,7 +2095,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
         native_command_document = m_navigable->active_document();
     GC::Ptr<DOM::Node> focused_area_before_keydown = m_navigable->active_document()->focused_area();
     GC::Ptr<HTML::Navigable> focused_navigable_before_keydown = m_navigable->page().focused_navigable();
-    auto dispatch_result = fire_keyboard_event(UIEvents::EventNames::keydown, m_navigable, key, modifiers, code_point, repeat);
+    auto dispatch_result = fire_keyboard_event(UIEvents::EventNames::keydown, m_navigable, key, modifiers, code_point, repeat, {}, physical_key);
     if (dispatch_result != EventResult::Accepted) {
         // A page that handles Tab or Escape itself gets the key, and the writing suggestion is dropped.
         if (first_is_one_of(key, UIEvents::KeyCode::Key_Tab, UIEvents::KeyCode::Key_Escape)) {
@@ -2167,7 +2127,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
     //         https://github.com/w3c/uievents/issues/266#issuecomment-1887917756
     if ((UIEvents::KeyboardEvent::produces_keypress(code_point) && !should_ignore_keydown_event(code_point, modifiers, should_insert_text))
         || is_enter_key_or_interoperable_enter_key_combo(key, modifiers)) {
-        dispatch_result = fire_keyboard_event(UIEvents::EventNames::keypress, m_navigable, key, modifiers, code_point, repeat);
+        dispatch_result = fire_keyboard_event(UIEvents::EventNames::keypress, m_navigable, key, modifiers, code_point, repeat, {}, physical_key);
         if (dispatch_result != EventResult::Accepted)
             return dispatch_result;
     }
@@ -2379,6 +2339,10 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
                     return EventResult::Handled;
                 }
             }
+            if (modifiers_without_shift_or_keypad == UIEvents::Mod_Ctrl) {
+                target->move_cursor_to_start_of_document(collapse);
+                return EventResult::Handled;
+            }
             target->move_cursor_to_start(collapse);
             return EventResult::Handled;
         }
@@ -2391,6 +2355,10 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
                     textarea_element->move_cursor_to_end_of_current_line(collapse);
                     return EventResult::Handled;
                 }
+            }
+            if (modifiers_without_shift_or_keypad == UIEvents::Mod_Ctrl) {
+                target->move_cursor_to_end_of_document(collapse);
+                return EventResult::Handled;
             }
             target->move_cursor_to_end(collapse);
             return EventResult::Handled;
@@ -2594,7 +2562,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
     return EventResult::Accepted;
 }
 
-EventResult EventHandler::handle_keyup(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat)
+EventResult EventHandler::handle_keyup(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key)
 {
     TemporaryChange handling_user_key_press { s_is_handling_user_key_press_or_paste, true };
     // Keyup events as a result of auto-repeat are not fired.
@@ -2605,7 +2573,7 @@ EventResult EventHandler::handle_keyup(UIEvents::KeyCode key, u32 modifiers, u32
     if (m_held_scroll_key == key)
         release_held_scroll_key();
 
-    return fire_keyboard_event(UIEvents::EventNames::keyup, m_navigable, key, modifiers, code_point, false);
+    return fire_keyboard_event(UIEvents::EventNames::keyup, m_navigable, key, modifiers, code_point, false, {}, physical_key);
 }
 
 EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, Vector<HTML::SelectedFile> files)
@@ -3259,7 +3227,7 @@ static GC::Ptr<DOM::Element> keyboard_activation_target(DOM::Node& target, UIEve
     if (is<HTML::HTMLSummaryElement>(*element))
         return DOM::RustFFI::rust_html_summary_is_summary_for_its_parent_details(element) ? element : nullptr;
 
-    if (key == UIEvents::Key_Return && element->created_hyperlink())
+    if (key == UIEvents::Key_Return && element->creates_a_hyperlink())
         return element;
 
     return nullptr;
@@ -3323,7 +3291,7 @@ EventResult EventHandler::handle_keyboard_activation(Utf16FlyString const& event
     // INTEROP: Like Blink and WebKit, hyperlinks activate on Enter keydown. Other controls activate on keypress,
     //          allowing either keydown or keypress to cancel their click.
     if (key == UIEvents::Key_Return) {
-        auto const& activation_event_name = activation_target->created_hyperlink() ? UIEvents::EventNames::keydown : UIEvents::EventNames::keypress;
+        auto const& activation_event_name = activation_target->creates_a_hyperlink() ? UIEvents::EventNames::keydown : UIEvents::EventNames::keypress;
         if (event_name != activation_event_name)
             return EventResult::Accepted;
         HTML::HTMLElement::fire_a_synthetic_pointer_event(HTML::EventNames::click, *activation_target, HTML::HTMLElement::NotTrusted::No, modifiers);
@@ -3333,7 +3301,16 @@ EventResult EventHandler::handle_keyboard_activation(Utf16FlyString const& event
     return EventResult::Accepted;
 }
 
-EventResult EventHandler::fire_keyboard_event(Utf16FlyString const& event_name, HTML::LocalNavigable& navigable, UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, Optional<u32> key_code)
+// An input method's keydown has the keyCode 229 and is part of a composition, so a page's key handling leaves it alone.
+// https://w3c.github.io/uievents/#determine-keydown-keyup-keyCode
+static void set_input_method_key_code(UIEvents::KeyboardEvent& event, u32 key_code)
+{
+    event.set_key_code(key_code);
+    if (key_code == 229)
+        event.set_is_composing(true);
+}
+
+EventResult EventHandler::fire_keyboard_event(Utf16FlyString const& event_name, HTML::LocalNavigable& navigable, UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, Optional<u32> key_code, UIEvents::KeyCode physical_key)
 {
     GC::Ptr<DOM::Document> document = navigable.active_document();
     if (!document)
@@ -3349,21 +3326,21 @@ EventResult EventHandler::fire_keyboard_event(Utf16FlyString const& event_name, 
                 auto* local_navigable = as_if<HTML::LocalNavigable>(*content_navigable);
                 if (!local_navigable)
                     return EventResult::Dropped;
-                return fire_keyboard_event(event_name, *local_navigable, key, modifiers, code_point, repeat, key_code);
+                return fire_keyboard_event(event_name, *local_navigable, key, modifiers, code_point, repeat, key_code, physical_key);
             }
         }
 
-        auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat);
+        auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat, physical_key);
         if (key_code.has_value())
-            event->set_key_code(*key_code);
+            set_input_method_key_code(*event, *key_code);
         auto cancelled = !focused_area->dispatch_event(event);
         return navigable.event_handler().handle_keyboard_activation(event_name, key, modifiers, *focused_area, cancelled, repeat);
     }
 
     // FIXME: De-duplicate this. This is just to prevent wasting a KeyboardEvent allocation when recursing into an (i)frame.
-    auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat);
+    auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat, physical_key);
     if (key_code.has_value())
-        event->set_key_code(*key_code);
+        set_input_method_key_code(*event, *key_code);
 
     GC::Ptr target = document->body() ?: &document->root();
     auto cancelled = !target->dispatch_event(event);
@@ -3961,11 +3938,6 @@ Optional<Painting::CaretPosition> EventHandler::caret_position_for_mouse_selecti
     if (!caret_position.has_value())
         return {};
 
-    if (editable_hit_node_before_focus && editable_hit_node_before_focus->is_connected() && !editing_host_before_focus) {
-        if (auto beside = caret_position_beside_block_editing_host(read, *caret_position, *editable_hit_node_before_focus); beside.has_value())
-            caret_position = beside;
-    }
-
     // INTEROP: A click outside an editing host that resolves to a position beside it, in content that is not editable,
     //          places no selection.
     if (caret_position->secondary_boundary.has_value()) {
@@ -4148,19 +4120,19 @@ void EventHandler::run_activation_behavior(DOM::Node const& node, unsigned butto
 {
     if (auto const* link = node.enclosing_link_element()) {
         GC::Ref<DOM::Document> document = *m_navigable->active_document();
-        auto href = link->href();
+        auto href = link->hyperlink_href();
 
         if (auto url = document->encoding_parse_url(href); url.has_value()) {
             // The UI process opens the link in a new tab, but navigates to it from this document — as following it
             // would, so the request carries the page's origin and referrer.
-            auto const& element = link->hyperlink_element_utils_element();
+            auto const& element = *link;
             auto navigation = [&] {
                 return HTML::prepare_navigation_from_document(*document, url.release_value(), element.hyperlink_referrer_policy());
             };
             if (button == UIEvents::MouseButton::Primary && (modifiers & UIEvents::Mod_PlatformCtrl) != 0) {
-                m_navigable->page().client().page_did_click_link(navigation(), link->target().to_byte_string(), modifiers);
+                m_navigable->page().client().page_did_click_link(navigation(), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers);
             } else if (button == UIEvents::MouseButton::Middle) {
-                m_navigable->page().client().page_did_middle_click_link(navigation(), link->target().to_byte_string(), modifiers);
+                m_navigable->page().client().page_did_middle_click_link(navigation(), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers);
             }
         }
     }
@@ -4308,7 +4280,7 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
     auto const* link = node_under_pointer->enclosing_link_element();
     Optional<URL::URL> link_url;
     if (link)
-        link_url = document->encoding_parse_url(link->href());
+        link_url = document->encoding_parse_url(link->hyperlink_href());
 
     // NB: An image without a source has nothing for the image menu to act on.
     auto* image_element = as_if<HTML::HTMLImageElement>(*context_menu_node);
@@ -4333,7 +4305,7 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
         // NB: An image inside a link, or under an image map's link, offers both the image and the link.
         Optional<HTML::PreparedNavigationDescriptor> link_navigation;
         if (link_url.has_value())
-            link_navigation = HTML::prepare_navigation_from_document(*document, *link_url, link->hyperlink_element_utils_element().hyperlink_referrer_policy());
+            link_navigation = HTML::prepare_navigation_from_document(*document, *link_url, link->hyperlink_referrer_policy());
 
         Optional<String> image_mime_type;
         if (auto request = image_element->current_request().shared_resource_request())
@@ -4346,10 +4318,10 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
         // A selected range is only offered when the click lands within it.
         (void)select_context_menu_text(read, document, coordinates, link);
         if (link_url.has_value()) {
-            auto const& element = link->hyperlink_element_utils_element();
+            auto const& element = *link;
             auto navigation = HTML::prepare_navigation_from_document(*document, link_url.release_value(), element.hyperlink_referrer_policy());
             m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = const_cast<DOM::Element&>(element), .position = page_viewport_position });
-            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, page_viewport_position, move(navigation), link->target().to_byte_string(), modifiers, selected_text_range_at_context_menu_position());
+            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, page_viewport_position, move(navigation), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers, selected_text_range_at_context_menu_position());
         }
     } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
         auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
@@ -4778,7 +4750,7 @@ static constexpr bool context_menu_press_selects_text()
 #endif
 }
 
-bool EventHandler::select_context_menu_text(Layout::BegunRead const& read, DOM::Document& document, MouseEventCoordinates const& coordinates, HTML::HTMLHyperlinkElementUtils const* link)
+bool EventHandler::select_context_menu_text(Layout::BegunRead const& read, DOM::Document& document, MouseEventCoordinates const& coordinates, DOM::Element const* link)
 {
     if (!context_menu_press_selects_text())
         return false;
@@ -4795,7 +4767,7 @@ bool EventHandler::select_context_menu_text(Layout::BegunRead const& read, DOM::
 
     // A link's text selects the whole link, unless the link is editable. Text that reaches the link through a shadow tree
     // is not among the link's descendants, so it selects as a word.
-    GC::Ptr<DOM::Element> link_element = link ? const_cast<DOM::Element*>(&link->hyperlink_element_utils_element()) : nullptr;
+    GC::Ptr<DOM::Element> link_element = const_cast<DOM::Element*>(link);
     if (link_element && hit_node->is_descendant_of(*link_element) && !hit_node->is_editable_or_editing_host()) {
         if (!range_contains_viewport_position(DOM::Range::create(*hit_node, 0, *hit_node, hit_node->length()), coordinates.viewport_position))
             return false;
@@ -6153,8 +6125,8 @@ void EventHandler::report_hovered_link_to_client(GC::Ptr<DOM::Node> target)
     Optional<URL::URL> hovered_link_url;
     // NB: A link in editable content is text to edit, which clicking does not follow.
     auto const* hovered_link_element = target->enclosing_link_element();
-    if (hovered_link_element && !hovered_link_element->hyperlink_element_utils_element().is_editable_or_editing_host())
-        hovered_link_url = target->document().encoding_parse_url(hovered_link_element->href());
+    if (hovered_link_element && !hovered_link_element->is_editable_or_editing_host())
+        hovered_link_url = target->document().encoding_parse_url(hovered_link_element->hyperlink_href());
     page.hover_link().request(move(hovered_link_url), target->document().unique_id());
 
     // Whatever the client shows now, this handler reported — so the hover is this handler's to end.

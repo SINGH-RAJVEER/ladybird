@@ -19,6 +19,7 @@
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
@@ -87,7 +88,6 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
@@ -2145,43 +2145,6 @@ bool LocalNavigable::is_familiar_with(Navigable& other)
     return false;
 }
 
-// https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
-static NonnullRefPtr<PolicyContainer> determine_navigation_params_policy_container(URL::URL const& response_url,
-    RefPtr<PolicyContainer> history_policy_container,
-    RefPtr<PolicyContainer> initiator_policy_container,
-    RefPtr<PolicyContainer> parent_policy_container,
-    RefPtr<PolicyContainer> response_policy_container)
-{
-    // 1. If historyPolicyContainer is not null, then:
-    if (history_policy_container) {
-        // FIXME: 1. Assert: responseURL requires storing the policy container in history.
-
-        // 2. Return a clone of historyPolicyContainer.
-        return history_policy_container->clone();
-    }
-
-    // 2. If responseURL is about:srcdoc, then:
-    if (response_url == URL::about_srcdoc()) {
-        // 1. Assert: parentPolicyContainer is not null.
-        VERIFY(parent_policy_container);
-
-        // 2. Return a clone of parentPolicyContainer.
-        return parent_policy_container->clone();
-    }
-
-    // 3. If responseURL is local and initiatorPolicyContainer is not null, then return a clone of initiatorPolicyContainer.
-    if (Fetch::Infrastructure::is_local_url(response_url) && initiator_policy_container)
-        return initiator_policy_container->clone();
-
-    // 4. If responsePolicyContainer is not null, then return responsePolicyContainer.
-    // FIXME: File a spec issue to say "a clone of" here for consistency
-    if (response_policy_container)
-        return response_policy_container->clone();
-
-    // 5. Return a new policy container.
-    return PolicyContainer::create();
-}
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#hand-off-to-external-software
 // FIXME: `resource` can also be a response: https://fetch.spec.whatwg.org/#concept-response
 static void hand_off_to_external_software(URL::URL const& resource, GC::Ref<LocalNavigable> navigable, SandboxingFlagSet sandboxing_flags, bool has_transient_activation, URL::Origin const& initiator_origin)
@@ -2242,7 +2205,6 @@ static GC::Ref<NavigationParams> create_navigation_params_from_a_srcdoc_resource
     Variant<SerializedPolicyContainer, DocumentState::Client> const& history_policy_container_variant,
     Optional<URL::URL> const& about_base_url,
     GC::Ptr<LocalNavigable> navigable,
-    SourceSnapshotParams const& source_snapshot_params,
     TargetSnapshotParams const& target_snapshot_params,
     UserNavigationInvolvement user_involvement,
     Optional<Utf16String> navigation_id,
@@ -2288,20 +2250,11 @@ static GC::Ref<NavigationParams> create_navigation_params_from_a_srcdoc_resource
     RefPtr<PolicyContainer> history_policy_container = history_policy_container_variant.visit(
         [&](SerializedPolicyContainer const& s) -> RefPtr<PolicyContainer> { return create_a_policy_container_from_serialized_policy_container(s); },
         [](DocumentState::Client) -> RefPtr<PolicyContainer> { return {}; });
-    RefPtr<PolicyContainer> policy_container;
-    if (navigable->container()) {
-        // NOTE: Specification assumes that only navigables corresponding to iframes can be navigated to about:srcdoc.
-        //       We also use srcdoc to implement load_html() for top level navigables so we need to null check container
-        //       because it might be null.
-        policy_container = determine_navigation_params_policy_container(*response->url(), history_policy_container, {}, navigable->container_document()->policy_container(), {});
-    } else if (navigable->parent()) {
-        // NB: The container document is in another process. Only its iframe element's srcdoc attribute navigates the
-        //     navigable to about:srcdoc, so the container document is the source document, whose policy container the
-        //     source snapshot params hold.
-        policy_container = determine_navigation_params_policy_container(*response->url(), history_policy_container, {}, source_snapshot_params.source_policy_container, {});
-    } else {
-        policy_container = PolicyContainer::create();
-    }
+    // NOTE: Specification assumes that only navigables corresponding to iframes can be navigated to about:srcdoc.
+    //       We also use srcdoc to implement load_html() for top level navigables, whose container state holds a new
+    //       policy container.
+    auto container_document_policy_container = create_a_policy_container_from_serialized_policy_container(navigable->container_state().document_policy_container);
+    auto policy_container = determine_navigation_params_policy_container(*response->url(), history_policy_container, {}, container_document_policy_container, {});
 
     // 7. Return a new navigation params, with
     //    id: navigationId
@@ -2578,15 +2531,21 @@ static void perform_navigation_params_fetch(JS::Realm& realm, GC::Ref<Navigation
         // history policy container: a clone of the oldDocState's history policy container if it is non-null; null otherwise
         // request referrer: oldDocState's request referrer
         // request referrer policy: oldDocState's request referrer policy
+        // initiator origin: oldDocState's initiator origin
         // origin: oldDocState's origin
+        // about base URL: oldDocState's about base URL
         // resource: oldDocState's resource
         // ever populated: oldDocState's ever populated
+        // was created via cross-origin redirects: oldDocState's was created via cross-origin redirects
         // navigable target name: oldDocState's navigable target name
+        // FIXME: A document state has no "was created via cross-origin redirects" to carry.
         auto new_doc_state = DocumentState::create(state_holder->navigable->page().client().allocate_cross_process_id());
         new_doc_state->set_history_policy_container(state_holder->history_policy_container);
         new_doc_state->set_request_referrer(state_holder->request_referrer);
         new_doc_state->set_request_referrer_policy(state_holder->request_referrer_policy);
+        new_doc_state->set_initiator_origin(state_holder->initiator_origin);
         new_doc_state->set_origin(state_holder->origin);
+        new_doc_state->set_about_base_url(state_holder->about_base_url);
         new_doc_state->set_resource(state_holder->resource);
         new_doc_state->set_ever_populated(state_holder->ever_populated);
         new_doc_state->set_navigable_target_name(state_holder->navigable_target_name);
@@ -2594,8 +2553,6 @@ static void perform_navigation_params_fetch(JS::Realm& realm, GC::Ref<Navigation
         //     entry still sends Sec-Fetch-Site:none for a URL the user agent supplied.
         new_doc_state->set_user_agent_initiated(state_holder->user_agent_initiated);
         state_holder->replacement_document_state = new_doc_state;
-        state_holder->initiator_origin = {};
-        state_holder->about_base_url = {};
 
         // 20. If locationURL's scheme is not an HTTP(S) scheme, then:
         if (!Fetch::Infrastructure::is_http_or_https_scheme(state_holder->location_url.value()->scheme())) {
@@ -2859,7 +2816,7 @@ static void create_navigation_params_by_fetching(
             .navigation_id = navigation_id,
             .container_document_csp_list = container_document
                 ? container_document->policy_container()->csp_list
-                : ContentSecurityPolicy::PolicyList { navigable->container_state().document_csp_list },
+                : ContentSecurityPolicy::PolicyList { navigable->container_state().document_policy_container.csp_list },
         });
     }
 
@@ -3054,7 +3011,7 @@ static void create_navigation_params_for_population(
                 document_state.origin,
                 document_state.history_policy_container,
                 document_state.about_base_url,
-                &navigable, source_snapshot_params, target_snapshot_params, user_involvement, navigation_id, navigation_timing_type));
+                &navigable, target_snapshot_params, user_involvement, navigation_id, navigation_timing_type));
         }
         // 2. Otherwise, if all of the following are true:
         //    - entry's URL's scheme is a fetch scheme; and
@@ -3694,20 +3651,8 @@ void LocalNavigable::continue_navigation_after_population_dispatch(PreparedNavig
         // 2. Let policyContainer be the result of determining navigation params policy container given
         //    response's URL, null, sourcePolicyContainer, navigable's container document's policy container,
         //    and null.
-        RefPtr<PolicyContainer> parent_policy_container;
-        if (auto container_document = this->container_document())
-            parent_policy_container = container_document->policy_container();
-        else if (*response_url == URL::about_srcdoc() && parent() && source_policy_container) {
-            // NB: The container document is in another process. Only its iframe element's srcdoc attribute navigates
-            //     the navigable to about:srcdoc, so the container document is the source document.
-            parent_policy_container = source_policy_container;
-        } else if (*response_url == URL::about_srcdoc()) {
-            // NOTE: Specification assumes that only navigables corresponding to iframes can be navigated to about:srcdoc.
-            //       We also use srcdoc to implement load_html() for top level navigables so we need a policy container
-            //       because the navigable might not have a container.
-            parent_policy_container = PolicyContainer::create();
-        }
-        auto policy_container = determine_navigation_params_policy_container(*response_url, {}, source_policy_container, parent_policy_container, {});
+        auto container_document_policy_container = create_a_policy_container_from_serialized_policy_container(container_state().document_policy_container);
+        auto policy_container = determine_navigation_params_policy_container(*response_url, {}, source_policy_container, container_document_policy_container, {});
 
         // 3. Let finalSandboxFlags be the union of targetSnapshotParams's sandboxing flags and
         //    policyContainer's CSP list's CSP-derived sandboxing flags.
@@ -4487,8 +4432,9 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
     VERIFY(history_handling == HistoryHandlingBehavior::Replace);
 
     // 2. If targetNavigable's ongoing navigation is no longer navigationId, then return.
-    // AD-HOC: Browsers return here only for a navigation that was stopped, not for one a later navigation superseded;
-    //         see https://github.com/whatwg/html/issues/12120. Stopping loading forgets the navigation's queued task.
+    // AD-HOC: Browsers return here only for a navigation that was stopped or that a form submission cancelled, not for
+    //         one any other later navigation superseded; see https://github.com/whatwg/html/issues/12120. Stopping
+    //         loading and planning a form submission's navigation forget the navigation's queued task.
     if (!m_queued_javascript_url_navigations.remove_first_matching([&](auto const& id) { return id == navigation_id; })) {
         finish_loading_without_navigation();
         return;
@@ -4887,7 +4833,7 @@ GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page> badge, Remot
         // NB: Like a document created in a child navigable, the stand-in's document inherits the insecure requests
         //     policy that the container's process reports for its node document.
         auto const& container_state = remote_navigable.replicated_state().container;
-        document->policy_container()->inherit_insecure_requests_policy(container_state.document_insecure_requests_policy, container_state.document_upgrade_insecure_navigations_set);
+        document->policy_container()->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
 
         page.ensure_compositor_host();
     }

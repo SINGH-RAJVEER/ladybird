@@ -17,6 +17,7 @@ set(SOURCES
     Fetch/Infrastructure/URL.cpp
     FileAPI/BlobURLStore.cpp
     FileAPI/SerializedBlobURLEntry.cpp
+    FileSystem/FileSystemRequest.cpp
     Gamepad/GamepadInput.cpp
     Gamepad/GamepadSharedState.cpp
     Gamepad/GamepadSnapshot.cpp
@@ -80,6 +81,7 @@ set(SOURCES
     SecureContexts/AbstractOperations.cpp
     StorageAPI/StorageEndpoint.cpp
     StorageAPI/StorageKey.cpp
+    UIEvents/PhysicalKey.cpp
     UpgradeInsecureRequests/InsecureRequestsPolicy.cpp
     WebDriver/BiDi.cpp
     WebDriver/Capabilities.cpp

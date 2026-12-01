@@ -42,6 +42,7 @@
 #include <LibWeb/HTML/HTMLTableRowElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
@@ -641,8 +642,8 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
 
             if (auto const* cell = as_if<HTML::HTMLTableCellElement>(element)) {
                 auto& details = node_data.details.ensure();
-                details.column_span = static_cast<i32>(cell->col_span());
-                details.row_span = static_cast<i32>(cell->row_span());
+                details.column_span = static_cast<i32>(HTML::table_cell_column_span(cell->get_attribute(HTML::AttributeNames::colspan)));
+                details.row_span = static_cast<i32>(HTML::table_cell_row_span(cell->get_attribute(HTML::AttributeNames::rowspan)));
 
                 // The cell's column index: the col_span sum of the cells before it in its row. Its row index isn't
                 // serialized — both bridges derive it from the row's position in the tree.
@@ -652,7 +653,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                     i32 col_index = 0;
                     for (auto const* prev = row->first_child(); prev && prev != cell; prev = prev->next_sibling()) {
                         if (auto const* prev_cell = as_if<HTML::HTMLTableCellElement>(prev))
-                            col_index += static_cast<i32>(prev_cell->col_span());
+                            col_index += static_cast<i32>(HTML::table_cell_column_span(prev_cell->get_attribute(HTML::AttributeNames::colspan)));
                     }
                     details.cell_column_index = col_index;
                 }
@@ -660,7 +661,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
 
             if (auto const* table = as_if<HTML::HTMLTableElement>(element)) {
                 auto& details = node_data.details.ensure();
-                auto rows = table->rows();
+                auto rows = static_cast<HTMLCollection*>(RustFFI::rust_dom_kept_collection(table, RustFFI::CollectionFilter::TableRows));
                 details.table_row_count = static_cast<i32>(rows->length());
                 // Column count: maximum over all rows of summed col_span.
                 i32 max_cols = 0;
@@ -671,7 +672,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                     i32 cols = 0;
                     for (auto const* c = row->first_child(); c; c = c->next_sibling()) {
                         if (auto const* cell = as_if<HTML::HTMLTableCellElement>(c))
-                            cols += static_cast<i32>(cell->col_span());
+                            cols += static_cast<i32>(HTML::table_cell_column_span(cell->get_attribute(HTML::AttributeNames::colspan)));
                     }
                     max_cols = max(max_cols, cols);
                 }
@@ -719,7 +720,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                             if (row_index < details.row_header_ids.size())
                                 details.row_header_ids[row_index] = cell_id;
                         }
-                        col_index += static_cast<i32>(cell->col_span());
+                        col_index += static_cast<i32>(HTML::table_cell_column_span(cell->get_attribute(HTML::AttributeNames::colspan)));
                     }
                 }
             }
@@ -748,14 +749,16 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             }
 
             // AtkValue fields for numeric-value elements.
-            if (auto const* progress = as_if<HTML::HTMLProgressElement>(element)) {
-                node_data.details.ensure().value_numeric = progress->value();
+            if (is<HTML::HTMLProgressElement>(element)) {
+                auto progress = RustFFI::rust_html_progress_values(&element);
+                node_data.details.ensure().value_numeric = progress.value;
                 node_data.details.ensure().value_minimum = 0.0;
-                node_data.details.ensure().value_maximum = progress->max();
-            } else if (auto const* meter = as_if<HTML::HTMLMeterElement>(element)) {
-                node_data.details.ensure().value_numeric = meter->value();
-                node_data.details.ensure().value_minimum = meter->min();
-                node_data.details.ensure().value_maximum = meter->max();
+                node_data.details.ensure().value_maximum = progress.maximum;
+            } else if (is<HTML::HTMLMeterElement>(element)) {
+                auto meter = RustFFI::rust_html_meter_values(&element);
+                node_data.details.ensure().value_numeric = meter.actual;
+                node_data.details.ensure().value_minimum = meter.minimum;
+                node_data.details.ensure().value_maximum = meter.maximum;
             } else if (auto const* input = as_if<HTML::HTMLInputElement>(element)) {
                 if (input->value_as_number_applies()) {
                     // NB: An input whose value is not a number, such as an empty one, has a NaN valueAsNumber.
@@ -896,10 +899,8 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                 node_data.details.ensure().keybinding = accesskey.release_value().to_utf8();
 
             String url;
-            if (auto const* anchor = as_if<HTML::HTMLAnchorElement>(element))
-                url = anchor->href().to_utf8();
-            else if (auto const* area = as_if<HTML::HTMLAreaElement>(element))
-                url = area->href().to_utf8();
+            if (element.is_html_anchor_element() || element.is_html_area_element())
+                url = element.hyperlink_href().to_utf8();
             if (!url.is_empty())
                 node_data.details.ensure().url = move(url);
 

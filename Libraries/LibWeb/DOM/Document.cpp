@@ -27,6 +27,7 @@
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGC/RootHashMap.h>
@@ -135,6 +136,7 @@
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
+#include <LibWeb/FileSystem/Locks.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BeforeUnloadEvent.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -231,7 +233,6 @@
 #include <LibWeb/Layout/TextNode.h>
 #include <LibWeb/Layout/TreeBuilder.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/NavigationTiming/PerformanceNavigationTiming.h>
@@ -665,7 +666,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     //         when it is created, as Chromium and WebKit do, instead of through its browsing context.
     if (navigation_params.navigable->parent()) {
         auto container_state = navigation_params.navigable->container_state();
-        document->policy_container()->inherit_insecure_requests_policy(container_state.document_insecure_requests_policy, container_state.document_upgrade_insecure_navigations_set);
+        document->policy_container()->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
     }
 
     // 11. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
@@ -1177,9 +1178,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_list_of_available_images);
     for (auto& it : m_map_of_preloaded_resources)
         visitor.visit(it.value);
-
-    for (auto* form_associated_element : m_form_associated_elements_with_form_attribute)
-        visitor.visit(form_associated_element->form_associated_element_to_html_element());
 
     visitor.visit(m_radio_button_group_registry);
 
@@ -2309,8 +2307,8 @@ void Document::respond_to_base_url_changes(URL::URL const& old_document_url, URL
         return TraversalDecision::Continue;
     });
 
-    // A table's, a table section's, a row's or a cell's background attribute maps to an image hint
-    // resolved against the base URL when it is published, so publish those hints again.
+    // The background attribute of a body, a table, a table section, a row or a cell maps to an image
+    // hint resolved against the base URL when it is published, so publish those hints again.
     if (!base_url_unchanged) {
         for_each_shadow_including_descendant([&](Node& node) {
             if (auto* element = as_if<Element>(node); element && element->has_attribute(HTML::AttributeNames::background)
@@ -6366,6 +6364,7 @@ void Document::run_unloading_cleanup_steps()
 
     FileAPI::run_unloading_cleanup_steps(*this);
     fully_exit_fullscreen();
+    FileSystem::run_unloading_cleanup_steps(*this);
     PictureInPicture::run_unloading_cleanup_steps(*this);
     WebLocks::run_unloading_cleanup_steps(*this);
 
@@ -9584,18 +9583,15 @@ void Document::subtree_was_moved(Badge<DOM::Node>, DOM::Node& subtree, DOM::Node
         did_add_supported_property_name();
 
     // NB: Form owners and SVG references must observe all of the subtree's IDs in their final scopes and order.
-    for (auto* form_associated_element : m_form_associated_elements_with_form_attribute) {
-        auto& element = form_associated_element->form_associated_element_to_html_element();
-        // NB: An ID-less control can gain a form owner when it enters a different tree scope. Descendants in a nested
-        //     shadow tree keep their scope, so only ordinary descendants need this additional reset.
-        if (moved_ids || (&old_root != &new_root && subtree.is_inclusive_ancestor_of(element)))
-            form_associated_element->element_with_id_was_added_or_removed({});
-    }
+    // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
+    RustFFI::rust_html_reset_form_owners_after_subtree_move(this, &subtree, &old_root != &new_root, moved_ids);
     if (moved_ids) {
         note_svg_paint_resources_changed();
         subtree.for_each_shadow_including_inclusive_descendant([&](Node& node) {
-            if (auto* element = as_if<Element>(node); element && element->id().has_value())
+            if (auto* element = as_if<Element>(node); element && element->id().has_value()) {
                 republish_svg_patterns_inheriting_from(*element->id());
+                rebuild_css_box_clip_path_referrers(*element->id());
+            }
             return TraversalDecision::Continue;
         });
     }
@@ -9603,8 +9599,8 @@ void Document::subtree_was_moved(Badge<DOM::Node>, DOM::Node& subtree, DOM::Node
 
 void Document::element_id_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> element, Optional<Utf16FlyString> old_id)
 {
-    for (auto* form_associated_element : m_form_associated_elements_with_form_attribute)
-        form_associated_element->element_id_changed({});
+    // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
+    RustFFI::rust_html_reset_form_owners_of_elements_with_form_attribute(this);
 
     if (should_be_in_potentially_named_elements(*element)) {
         insert_in_tree_order(m_potentially_named_elements, element);
@@ -9618,16 +9614,20 @@ void Document::element_id_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> ele
     //     Rust/src/dom/id_map.rs.
     auto new_id = element->id();
     note_svg_paint_resources_changed();
-    if (old_id.has_value())
+    if (old_id.has_value()) {
         republish_svg_patterns_inheriting_from(*old_id);
-    if (new_id.has_value())
+        rebuild_css_box_clip_path_referrers(*old_id);
+    }
+    if (new_id.has_value()) {
         republish_svg_patterns_inheriting_from(*new_id);
+        rebuild_css_box_clip_path_referrers(*new_id);
+    }
 }
 
 void Document::element_with_id_was_added(Badge<DOM::Element>, GC::Ref<DOM::Element> element)
 {
-    for (auto* form_associated_element : m_form_associated_elements_with_form_attribute)
-        form_associated_element->element_with_id_was_added_or_removed({});
+    // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
+    RustFFI::rust_html_reset_form_owners_of_elements_with_form_attribute(this);
 
     if (is_potentially_named_element_by_id(*element) && element->root().is_document()) {
         insert_in_tree_order(m_potentially_named_elements, element);
@@ -9639,13 +9639,14 @@ void Document::element_with_id_was_added(Badge<DOM::Element>, GC::Ref<DOM::Eleme
     if (auto id = element->id(); id.has_value()) {
         note_svg_paint_resources_changed();
         republish_svg_patterns_inheriting_from(*id);
+        rebuild_css_box_clip_path_referrers(*id);
     }
 }
 
 void Document::element_with_id_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Element> element)
 {
-    for (auto* form_associated_element : m_form_associated_elements_with_form_attribute)
-        form_associated_element->element_with_id_was_added_or_removed({});
+    // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
+    RustFFI::rust_html_reset_form_owners_of_elements_with_form_attribute(this);
 
     (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
 
@@ -9653,6 +9654,7 @@ void Document::element_with_id_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Ele
     if (auto id = element->id(); id.has_value()) {
         note_svg_paint_resources_changed();
         republish_svg_patterns_inheriting_from(*id);
+        rebuild_css_box_clip_path_referrers(*id);
     }
 }
 
@@ -9695,18 +9697,6 @@ HTML::RadioButtonGroupRegistry& Document::ensure_radio_button_group_registry()
     if (!m_radio_button_group_registry)
         m_radio_button_group_registry = heap().allocate<HTML::RadioButtonGroupRegistry>();
     return *m_radio_button_group_registry;
-}
-
-void Document::add_form_associated_element_with_form_attribute(HTML::FormAssociatedElement& form_associated_element)
-{
-    m_form_associated_elements_with_form_attribute.append(&form_associated_element);
-}
-
-void Document::remove_form_associated_element_with_form_attribute(HTML::FormAssociatedElement& form_associated_element)
-{
-    m_form_associated_elements_with_form_attribute.remove_all_matching([&](auto* element) {
-        return element == &form_associated_element;
-    });
 }
 
 void Document::set_design_mode_enabled_state(bool design_mode_enabled)
@@ -10854,10 +10844,15 @@ void Document::set_picture_in_picture_element(GC::Ptr<Element> element)
     if (element)
         CSS::record_element_state_changed(*element, CSS::PseudoClass::PictureInPicture, true);
 
-    if (auto* media_element = as_if<HTML::HTMLMediaElement>(old_element.ptr()))
+    // NB: A Picture-in-Picture video stays on screen while its document is hidden, so it may keep the screen awake.
+    if (auto* media_element = as_if<HTML::HTMLMediaElement>(old_element.ptr())) {
         media_element->update_controls();
-    if (auto* media_element = as_if<HTML::HTMLMediaElement>(element.ptr()))
+        media_element->update_screen_wake_lock();
+    }
+    if (auto* media_element = as_if<HTML::HTMLMediaElement>(element.ptr())) {
         media_element->update_controls();
+        media_element->update_screen_wake_lock();
+    }
 
     // Being the Picture-in-Picture element is part of a video's paint facts, apart from anything its controls change.
     if (auto* video_element = as_if<HTML::HTMLVideoElement>(old_element.ptr()))
@@ -11226,6 +11221,43 @@ void Document::republish_svg_patterns_inheriting_from(Utf16FlyString const& id, 
         if (auto pattern_id = pattern.id(); pattern_id.has_value())
             republish_svg_patterns_inheriting_from(*pattern_id, republished);
     }
+}
+
+static void remove_stale_css_box_clip_path_referrers(Utf16FlyString const& id, GC::WeakHashSet<Element>& referrers)
+{
+    GC::RootVector<GC::Ref<Element>> stale_referrers;
+    for (auto& referrer : referrers) {
+        if (!Layout::css_box_references_clip_path(referrer, id))
+            stale_referrers.append(referrer);
+    }
+    for (auto& referrer : stale_referrers)
+        referrers.remove(*referrer);
+}
+
+void Document::register_css_box_clip_path_referrer(Utf16FlyString const& id, Element& element)
+{
+    m_css_box_clip_path_referrers.ensure(id).set(element);
+    if (m_css_box_clip_path_referrers.size() <= m_css_box_clip_path_referrers_sweep_size)
+        return;
+    m_css_box_clip_path_referrers.remove_all_matching([](auto const& id, auto& referrers_of_id) {
+        remove_stale_css_box_clip_path_referrers(id, referrers_of_id);
+        return referrers_of_id.is_empty();
+    });
+    m_css_box_clip_path_referrers_sweep_size = max<size_t>(64, m_css_box_clip_path_referrers.size() * 2);
+}
+
+void Document::rebuild_css_box_clip_path_referrers(Utf16FlyString const& id)
+{
+    auto referrers = m_css_box_clip_path_referrers.find(id);
+    if (referrers == m_css_box_clip_path_referrers.end())
+        return;
+    remove_stale_css_box_clip_path_referrers(id, referrers->value);
+    for (auto& referrer : referrers->value) {
+        if (referrer.is_connected())
+            referrer.set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange);
+    }
+    if (referrers->value.is_empty())
+        m_css_box_clip_path_referrers.remove(referrers);
 }
 
 void Document::note_svg_paint_resources_changed()
@@ -12369,23 +12401,42 @@ QuerySelectorResultCache& Document::query_selector_result_cache()
     return *m_query_selector_result_cache;
 }
 
-bool Document::tree_references_id_from_aria(Node const& root, Utf16FlyString const& id) const
+bool Document::tree_references_element_from_aria(Node const& root, Element const& element) const
 {
-    auto dom_tree_version = root.dom_tree_version();
-    if (auto entry = m_ids_referenced_from_aria.get(root); entry.has_value() && entry->dom_tree_version == dom_tree_version)
-        return entry->ids.contains(id);
+    auto is_referenced = [&](ElementsReferencedFromAria const& entry) {
+        if (entry.explicitly_set_elements.contains(element.unique_id()))
+            return true;
+        auto id = element.id();
+        return id.has_value() && entry.ids.contains(*id);
+    };
 
-    IdsReferencedFromAria entry { dom_tree_version, {} };
-    root.for_each_in_subtree_of_type<HTML::HTMLElement>([&](auto const& element) {
-        for (auto& reference : element.parse_id_reference_list(element.aria_labelled_by()))
+    auto dom_tree_version = root.dom_tree_version();
+    if (auto entry = m_elements_referenced_from_aria.get(root); entry.has_value() && entry->dom_tree_version == dom_tree_version)
+        return is_referenced(*entry);
+
+    ElementsReferencedFromAria entry { dom_tree_version, {}, {} };
+    root.for_each_in_subtree_of_type<Element>([&](auto const& referencing_element) {
+        for (auto& reference : referencing_element.parse_id_reference_list(referencing_element.aria_labelled_by()))
             entry.ids.set(Utf16FlyString { move(reference) });
-        for (auto& reference : element.parse_id_reference_list(element.aria_described_by()))
+        for (auto& reference : referencing_element.parse_id_reference_list(referencing_element.aria_described_by()))
             entry.ids.set(Utf16FlyString { move(reference) });
+
+        // NB: Elements set through ariaLabelledByElements and ariaDescribedByElements are referenced too.
+        auto add_explicitly_set_elements = [&](Optional<Vector<GC::Weak<Element>> const&> elements) {
+            if (!elements.has_value())
+                return;
+            for (auto const& referenced_element : *elements) {
+                if (referenced_element)
+                    entry.explicitly_set_elements.set(referenced_element->unique_id());
+            }
+        };
+        add_explicitly_set_elements(referencing_element.aria_labelled_by_elements());
+        add_explicitly_set_elements(referencing_element.aria_described_by_elements());
         return TraversalDecision::Continue;
     });
-    auto is_referenced = entry.ids.contains(id);
-    m_ids_referenced_from_aria.set(root, move(entry));
-    return is_referenced;
+    auto result = is_referenced(entry);
+    m_elements_referenced_from_aria.set(root, move(entry));
+    return result;
 }
 
 }

@@ -1508,9 +1508,6 @@ public:
     // https://drafts.csswg.org/css-anchor-position-1/#determining
     AnchorNameMap& anchor_name_map() { return m_anchor_name_map; }
 
-    void add_form_associated_element_with_form_attribute(HTML::FormAssociatedElement&);
-    void remove_form_associated_element_with_form_attribute(HTML::FormAssociatedElement&);
-
     HTML::RadioButtonGroupRegistry& ensure_radio_button_group_registry();
 
     bool design_mode_enabled_state() const { return m_design_mode_enabled; }
@@ -1556,6 +1553,7 @@ public:
     void register_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void unregister_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id);
+    void register_css_box_clip_path_referrer(Utf16FlyString const& id, Element&);
     void schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope);
     bool can_compute_client_rects_without_accumulated_visual_contexts_update(Layout::Node const&) const;
     void schedule_accumulated_visual_context_update(Layout::BegunRead const& read, Element&, AccumulatedVisualContextUpdateScope);
@@ -1901,7 +1899,7 @@ public:
     QuerySelectorResultCache& query_selector_result_cache();
 
     // Whether the aria-labelledby or aria-describedby of an element in the tree of root references id.
-    bool tree_references_id_from_aria(Node const& root, Utf16FlyString const& id) const;
+    bool tree_references_element_from_aria(Node const& root, Element const&) const;
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
     void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
@@ -1962,6 +1960,7 @@ private:
     friend struct CompositorAnimationUpdatePass;
 
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id, HashTable<SVG::SVGPatternElement const*>& republished);
+    void rebuild_css_box_clip_path_referrers(Utf16FlyString const& id);
 
     void finish_animated_style_update();
     void service_compositor_animation_wakeup(double timestamp);
@@ -2524,8 +2523,6 @@ private:
     bool m_ready_to_run_scripts { false };
     GC::Ptr<GC::Function<void()>> m_deferred_parser_start;
 
-    Vector<HTML::FormAssociatedElement*> m_form_associated_elements_with_form_attribute;
-
     GC::Ptr<HTML::RadioButtonGroupRegistry> m_radio_button_group_registry;
 
     Vector<GC::Ref<DOM::Element>> m_potentially_named_elements;
@@ -2533,6 +2530,10 @@ private:
     // Every connected <pattern>, which is what lets a pattern that inherits attributes from the pattern its `href` names
     // be republished when the chain changes.
     SVG::SVGPatternElement::DocumentPatternElementList m_svg_pattern_elements;
+
+    // The elements whose CSS box's `clip-path` named each id when their style was last published.
+    HashMap<Utf16FlyString, GC::WeakHashSet<Element>> m_css_box_clip_path_referrers;
+    size_t m_css_box_clip_path_referrers_sweep_size { 64 };
 
     AnchorNameMap m_anchor_name_map;
 
@@ -2713,11 +2714,12 @@ private:
 
     // The ids that aria-labelledby and aria-describedby reference in a tree, validated lazily against the tree's
     // dom_tree_version. Computing accessible names asks this for the parent and the ancestors of every text node.
-    struct IdsReferencedFromAria {
+    struct ElementsReferencedFromAria {
         u64 dom_tree_version { 0 };
         HashTable<Utf16FlyString> ids;
+        HashTable<UniqueNodeID> explicitly_set_elements;
     };
-    mutable GC::WeakHashMap<Node, IdsReferencedFromAria> m_ids_referenced_from_aria;
+    mutable GC::WeakHashMap<Node, ElementsReferencedFromAria> m_elements_referenced_from_aria;
 
     // https://fullscreen.spec.whatwg.org/#list-of-pending-fullscreen-events
     Vector<PendingFullscreenEvent> m_pending_fullscreen_events;

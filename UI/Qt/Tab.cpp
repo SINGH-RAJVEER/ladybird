@@ -604,8 +604,13 @@ void Tab::initialize(Optional<u64> hub_view_id)
         passkey_popover().show_choice(kind, qstring_from_ak_string(rp_id), options, AK::move(on_choice));
     };
 
-    view().on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, Function<void()> on_cancel) {
-        passkey_popover().show_security_key_prompt(kind, qstring_from_ak_string(rp_id), AK::move(on_cancel));
+    view().on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
+        passkey_popover().show_security_key_prompt(kind, qstring_from_ak_string(rp_id), qr_code, AK::move(on_cancel));
+    };
+
+    view().on_update_phone_prompt = [this](WebView::PhonePromptState state) {
+        if (m_passkey_popover)
+            m_passkey_popover->show_phone_state(state);
     };
 
     view().on_request_pin = [this](WebView::PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
@@ -626,6 +631,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_state_change = [this](Hub::ViewState const& previous_state) {
+        if (previous_state.url != view().url())
+            emit url_changed();
         if (previous_state.page_mute_state != view().page_mute_state())
             emit audio_state_changed(tab_index());
     };
@@ -1310,8 +1317,7 @@ void Tab::set_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
     case Web::ScreenWakeLockState::Acquired:
         if (m_screen_display_sleep_inhibitor.has_value())
             break;
-        if (auto inhibitor = WakeLock::DisplaySleepInhibitor::create("Ladybird Content"sv); !inhibitor.is_error())
-            m_screen_display_sleep_inhibitor = inhibitor.release_value();
+        m_screen_display_sleep_inhibitor = WakeLock::DisplaySleepInhibitor::create(WebView::sleep_inhibition_reason("Playing video"sv, url(), view().is_private()));
         break;
     }
 }

@@ -665,6 +665,22 @@ pub const ELEMENT_INITIAL_STYLE_FEATURES_PENDING: u8 = 1 << 7;
 /// Whether the element has a DOMTokenList for its class attribute, which C++ sets as it makes it, and never clears.
 pub const ELEMENT_REFLECTION_HAS_CLASS_LIST: u8 = 1 << 0;
 
+/// The type attribute states of an input element that Rust tells apart, as the class state of the element, numbered
+/// as C++'s HTML::HTMLInputElement::TypeAttributeState numbers them.
+/// https://html.spec.whatwg.org/multipage/input.html#attr-input-type
+pub const INPUT_TYPE_STATE_HIDDEN: u8 = 0;
+pub const INPUT_TYPE_STATE_SUBMIT_BUTTON: u8 = 18;
+pub const INPUT_TYPE_STATE_IMAGE_BUTTON: u8 = 19;
+pub const INPUT_TYPE_STATE_RESET_BUTTON: u8 = 20;
+pub const INPUT_TYPE_STATE_BUTTON: u8 = 21;
+
+/// The type attribute states of a button element, as the class state of the element, which Rust keeps.
+/// https://html.spec.whatwg.org/multipage/form-elements.html#attr-button-type
+pub const BUTTON_TYPE_STATE_SUBMIT: u8 = 0;
+pub const BUTTON_TYPE_STATE_RESET: u8 = 1;
+pub const BUTTON_TYPE_STATE_BUTTON: u8 = 2;
+pub const BUTTON_TYPE_STATE_AUTO: u8 = 3;
+
 /// The state that names an element, which C++ embeds in DOM::Element as its only storage of it.
 /// https://dom.spec.whatwg.org/#concept-element
 #[derive(Trace)]
@@ -688,6 +704,10 @@ pub struct ElementCore {
     flags: Cell<u8>,
     /// The ELEMENT_REFLECTION_* flags, of the objects that reflect the element's attributes.
     reflection_flags: Cell<u8>,
+    /// A state of the element that its class keeps here: the type attribute state of an input element or a button
+    /// element, see INPUT_TYPE_STATE_* and BUTTON_TYPE_STATE_*, which C++ writes for an input element and Rust for a
+    /// button element as the state changes, or the flags of a label element, which Rust keeps.
+    class_state: Cell<u8>,
     /// https://dom.spec.whatwg.org/#concept-element-shadow-root
     shadow_root: ShadowRootMember,
     /// The generation of the parent's child list that `child_index` and `child_index_of_type` were counted in, or 0
@@ -717,12 +737,25 @@ impl ElementCore {
             style_attribute_is_dirty: Cell::new(false),
             flags: Cell::new(flags),
             reflection_flags: Cell::new(0),
+            class_state: Cell::new(0),
             shadow_root: ShadowRootMember::null(),
             parent_child_index_generation: Cell::new(0),
             child_index: Cell::new(0),
             child_index_of_type: Cell::new(0),
             assigned_slot: ElementMember::new(None),
         }
+    }
+
+    /// The state the element's class keeps in the core, see `class_state`.
+    #[inline(always)]
+    pub(crate) fn class_state(&self) -> u8 {
+        self.class_state.get()
+    }
+
+    /// Sets the state the element's class keeps in the core, see `class_state`.
+    #[inline(always)]
+    pub(crate) fn set_class_state(&self, state: u8) {
+        self.class_state.set(state);
     }
 
     /// Whether the core holds what new() writes into the core of a new element, but for the name, for C++ to check that
@@ -741,6 +774,7 @@ impl ElementCore {
             && !self.style_attribute_is_dirty.get()
             && self.flags.get() == 0
             && self.reflection_flags.get() == 0
+            && self.class_state.get() == 0
             && self.shadow_root.get().is_none()
             && self.parent_child_index_generation.get() == 0
             && self.child_index.get() == 0
@@ -895,6 +929,7 @@ impl ElementCore {
             style_attribute_is_dirty: Cell::new(false),
             flags: Cell::new(0),
             reflection_flags: Cell::new(0),
+            class_state: Cell::new(0),
             shadow_root: ShadowRootMember::null_for_test(),
             parent_child_index_generation: Cell::new(0),
             child_index: Cell::new(0),

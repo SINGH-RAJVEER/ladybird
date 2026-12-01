@@ -19,6 +19,7 @@
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/ElementRareData.h>
@@ -40,18 +41,23 @@
 #include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
+#include <LibWeb/HTML/HTMLFrameSetElement.h>
 #include <LibWeb/HTML/HTMLHeadingElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLabelElement.h>
+#include <LibWeb/HTML/HTMLMeterElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLParagraphElement.h>
+#include <LibWeb/HTML/HTMLProgressElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
+#include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLSummaryElement.h>
+#include <LibWeb/HTML/HTMLTableElement.h>
+#include <LibWeb/HTML/HTMLTemplateElement.h>
 #include <LibWeb/HTML/Numbers.h>
-#include <LibWeb/HTML/PopoverTargetAttributes.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/ToggleEvent.h>
 #include <LibWeb/HTML/Window.h>
@@ -169,7 +175,7 @@ HTMLElement::HTMLElement(DOM::VtableProbe probe)
 HTMLElement::HTMLElement(DOM::RustMadePrefix prefix)
     : Element(prefix)
 {
-    // NB: libweb_rust reads a slot as the HTMLSlotElementPrefix it starts with, which starts with an HTMLElementPrefix.
+    // NB: libweb_rust reads an HTML element as the HTMLElementPrefix it starts with.
     static_assert(sizeof(HTMLElement) == sizeof(DOM::RustFFI::HTMLElementPrefix));
     static_assert(offsetof(HTMLElement, m_content_editable_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, content_editable_state));
     static_assert(offsetof(HTMLElement, m_click_in_progress) == offsetof(DOM::RustFFI::HTMLElementPrefix, click_in_progress));
@@ -237,12 +243,41 @@ void HTMLElement::set_dir(Utf16View dir)
 
 bool HTMLElement::is_focusable() const
 {
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-button-element
+    // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+    if (is_html_button_element()) {
+        return associated_shadow_host_pseudo_element() != CSS::PseudoElement::WebkitSearchCancelButton
+            && !DOM::RustFFI::rust_html_is_disabled_form_control(this)
+            && meets_focusable_area_rendering_requirements();
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    if (is_html_area_element()) {
+        // NB: Platform conventions decide whether an area element without a tabindex attribute is a focusable area.
+        //     Like other engines, only area elements that create a hyperlink are considered focusable areas.
+        if (!creates_a_hyperlink() && !HTML::parse_integer(attribute(HTML::AttributeNames::tabindex).value_or({})).has_value())
+            return false;
+
+        // The shapes of area elements in an image map associated with an img element that is being rendered and is
+        // not inert.
+        // NB: Area elements are never rendered themselves, so the rendering and inertness requirements apply to an
+        //     associated image element instead.
+        return HTMLImageElement::first_associated_with_area(*this, [](HTMLImageElement& image_element) {
+            return image_element.meets_focusable_area_rendering_requirements() && !image_element.is_inert();
+        }) != nullptr;
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-a-element
+    // a elements that have an href attribute
+    auto is_anchor_with_href = [this] {
+        return is_html_anchor_element() && has_attribute(HTML::AttributeNames::href);
+    };
     // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-summary-element
     // summary elements that are the first summary element child of a details element
     auto is_summary_for_its_parent_details = [this] {
         return is<HTMLSummaryElement>(*this) && DOM::RustFFI::rust_html_summary_is_summary_for_its_parent_details(this);
     };
-    return (Base::is_focusable() || is_editing_host() || is_summary_for_its_parent_details())
+    return (Base::is_focusable() || is_editing_host() || is_anchor_with_href() || is_summary_for_its_parent_details())
         && meets_focusable_area_rendering_requirements();
 }
 
@@ -1211,15 +1246,14 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
             MUST(hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::No, IgnoreDomState::Yes, nullptr));
     }();
 
-    if (!namespace_.has_value() && is_form_associated_element()) {
-        form_node_attribute_changed(name, value);
-        form_associated_element_attribute_changed(name, old_value, value, namespace_);
-        if (name == HTML::AttributeNames::disabled) {
-            if (auto* input = as_if<HTMLInputElement>(*this))
-                Painting::push_form_control_paint_facts(*input);
-            set_needs_repaint();
-        }
-    }
+    // NB: libweb_rust runs the attribute change steps of form-associated elements, see Rust/src/html/form_controls.rs.
+}
+
+void HTMLElement::disabled_state_may_have_changed()
+{
+    if (auto* input = as_if<HTMLInputElement>(*this))
+        Painting::push_form_control_paint_facts(*input);
+    set_needs_repaint();
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
@@ -1293,19 +1327,12 @@ void HTMLElement::inserted()
         set_subtree_inertness(true);
 
     if (is_form_associated_element()) {
-        form_node_was_inserted();
-        form_associated_element_was_inserted();
+        // NB: libweb_rust runs the insertion steps of a form-associated element, see Rust/src/html/form_owner.rs.
+        DOM::RustFFI::rust_html_form_associated_element_was_inserted(this);
 
         // The control brought its constraints into a form and whatever fieldsets are above it, and
-        // `:invalid` on either of those is a statement about the controls under it. Published here
-        // rather than in form_associated_element_was_inserted(), which subclasses override without
-        // calling up.
+        // `:invalid` on either of those is a statement about the controls under it.
         CSS::Invalidation::invalidate_style_after_validity_change(*this);
-
-        // Whether the placeholder shows is decided by the control's value, which a text control
-        // keeps in the shadow tree that form_associated_element_was_inserted() has just built. The
-        // state published as the element connected was read before that existed.
-        CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
     }
 }
 
@@ -1365,8 +1392,7 @@ GC::Ptr<DOM::NodeList> HTMLElement::labels()
     auto& labels = ensure_html_element_rare_data().labels;
     if (!labels) {
         auto filter = GC::create_function(heap(), GC::captures(*this), [](HTMLElement const& element, DOM::Node const& node) {
-            auto const* label_element = as_if<HTMLLabelElement>(node);
-            return label_element && label_element->control().ptr() == &element;
+            return is<HTMLLabelElement>(node) && DOM::RustFFI::rust_html_label_control(&node) == &element;
         });
         labels = DOM::LiveNodeList::create(root(), DOM::LiveNodeList::Scope::Descendants, filter, DOM::LiveNodeList::Kind::Labels);
     }
@@ -1450,11 +1476,47 @@ void HTMLElement::click()
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
-bool HTMLElement::is_form_associated_custom_element() const
+// https://html.spec.whatwg.org/multipage/forms.html#category-label
+bool HTMLElement::input_element_is_labelable() const
 {
-    // An autonomous custom element is called a form-associated custom element if the element is associated with a
-    // custom element definition whose form-associated field is set to true.
-    return custom_element_definition() && custom_element_definition()->form_associated();
+    return static_cast<HTMLInputElement const&>(*this).type_state() != HTMLInputElement::TypeAttributeState::Hidden;
+}
+
+// https://drafts.csswg.org/css-ui/#devolvable
+bool HTMLElement::input_element_is_devolvable_widget() const
+{
+    auto const& input = static_cast<HTMLInputElement const&>(*this);
+    using TypeAttributeState = HTMLInputElement::TypeAttributeState;
+    switch (input.type_state()) {
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+    // An input element whose type attribute is in the Text, Telephone, URL, or Email state, is a devolvable widget.
+    case TypeAttributeState::Text:
+    case TypeAttributeState::Telephone:
+    case TypeAttributeState::URL:
+    case TypeAttributeState::Email:
+    // An input element whose type attribute is in the Search state is a devolvable widget.
+    case TypeAttributeState::Search:
+    // An input element whose type attribute is in the Password state is a devolvable widget.
+    case TypeAttributeState::Password:
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-domain-specific-widgets
+    // An input element whose type attribute is in the Date state is a devolvable widget [...]
+    // An input element whose type attribute is in the Month state is a devolvable widget [...]
+    // An input element whose type attribute is in the Week state is a devolvable widget [...]
+    // An input element whose type attribute is in the Time state is a devolvable widget [...]
+    // An input element whose type attribute is in the Local Date and Time state is a devolvable widget [...]
+    // An input element whose type attribute is in the Number state is a devolvable widget [...]
+    case TypeAttributeState::Date:
+    case TypeAttributeState::Month:
+    case TypeAttributeState::Week:
+    case TypeAttributeState::Time:
+    case TypeAttributeState::LocalDateAndTime:
+    case TypeAttributeState::Number:
+        return true;
+    default:
+        // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
+        // When an element uses button layout, it is a devolvable widget [...]
+        return input.uses_button_layout();
+    }
 }
 
 OrderedHashMap<Utf16FlyString, Utf16String>& HTMLElement::internal_content_attribute_map()
@@ -1649,6 +1711,16 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     if (auto role = default_role_of_class(node_class_id()); role.has_value())
         return role;
 
+    if (is_html_anchor_element() || is_html_area_element()) {
+        // https://www.w3.org/TR/html-aria/#el-a-no-href
+        // https://www.w3.org/TR/html-aria/#el-area-no-href
+        if (!hyperlink_href().is_empty())
+            return ARIA::Role::link;
+        // https://www.w3.org/TR/html-aria/#el-a
+        // https://www.w3.org/TR/html-aria/#el-area
+        return ARIA::Role::generic;
+    }
+
     // https://www.w3.org/TR/html-aria/#el-li
     if (is_html_li_element()) {
         for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
@@ -1660,6 +1732,56 @@ Optional<ARIA::Role> HTMLElement::default_role() const
         // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
         // computedrole as if the ignored role token had not been included.
         return ARIA::Role::none;
+    }
+
+    if (node_class_id() == DOM::NodeClassId::HTMLTableCellElement) {
+        // A cell that isn't in a table (one a script inserted into some other element, e.g.) has none of the roles below.
+        auto const* table_element = first_ancestor_of_type<HTMLTableElement>();
+        if (!table_element)
+            return {};
+
+        if (local_name() == TagNames::th) {
+            // https://w3c.github.io/html-aam/#el-th-columnheader
+            // th (is a column header or column group header): columnheader role
+            // https://w3c.github.io/html-aam/#el-th-rowheader
+            // th (is a row header or row group header): rowheader role
+            // Which of those a th is, the HTML table model derives from its scope attribute: A header cell "is said to be a
+            // column header if any of the following are true: the cell's scope attribute is in the Column state; or the
+            // cell's scope attribute is in the Auto state, and there are no data cells in any of the cells covering slots
+            // with y-coordinates y .. y+height-1", and likewise "a row header if any of the following are true: the cell's
+            // scope attribute is in the Row state; or the cell's scope attribute is in the Auto state, the cell is not a
+            // column header, and there are no data cells in any of the cells covering slots with x-coordinates x ..
+            // x+width-1". The colgroup and rowgroup keywords make it a column group header or a row group header. Blink
+            // (AXNodeObject::DetermineTableCellRole), WebKit (AccessibilityNodeObject::isColumnHeader) and Gecko
+            // (HTMLTableHeaderCellAccessible::NativeRole) all map the four keywords this way before any heuristic.
+            // https://html.spec.whatwg.org/multipage/tables.html#column-header
+            auto scope = get_attribute_value(HTML::AttributeNames::scope);
+            if (scope.utf16_view().is_one_of_ignoring_ascii_case("col"sv, "colgroup"sv))
+                return ARIA::Role::columnheader;
+            if (scope.utf16_view().is_one_of_ignoring_ascii_case("row"sv, "rowgroup"sv))
+                return ARIA::Role::rowheader;
+            for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
+                // AD-HOC: The ancestor checks here aren’t explicitly defined in the spec, but implicitly follow from what
+                // the spec does state, and from the physical placement/layout of elements. Also, the el-th and el-th-in-row
+                // tests at https://wpt.fyi/results/html-aam/table-roles.html require doing these ancestor checks — and
+                // implementing them causes the behavior to match that of other engines.
+                if (ancestor->local_name() == TagNames::thead)
+                    return ARIA::Role::columnheader;
+                if (ancestor->local_name() == TagNames::tbody)
+                    return ARIA::Role::rowheader;
+            }
+        }
+        // https://w3c.github.io/html-aam/#el-td
+        // https://w3c.github.io/html-aam/#el-th/
+        // (ancestor table element has table role)
+        if (table_element->role_or_default() == ARIA::Role::table)
+            return ARIA::Role::cell;
+        // https://w3c.github.io/html-aam/#el-td-gridcell
+        // https://w3c.github.io/html-aam/#el-th-gridcell
+        // (ancestor table element has grid or treegrid role)
+        if (first_is_one_of(table_element->role_or_default(), ARIA::Role::grid, ARIA::Role::gridcell))
+            return ARIA::Role::gridcell;
+        return {};
     }
 
     // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
@@ -2598,7 +2720,7 @@ GC::Ptr<HTMLElement> HTMLElement::nearest_inclusive_target_popover()
     // 2. While currentNode is not null:
     while (current_node) {
         // 1. Let targetPopover be currentNode's popover target element.
-        auto target_popover = PopoverTargetAttributes::get_the_popover_target_element(*current_node);
+        auto* target_popover = as_if<HTMLElement>(const_cast<DOM::Node*>(DOM::RustFFI::rust_html_popover_target_element(current_node)));
 
         // 2. If targetPopover is not null and targetPopover's popover attribute is in the Auto state or the Hint state, and targetPopover's popover visibility state is showing, then return targetPopover.
         if (target_popover) {
@@ -2754,6 +2876,12 @@ GC::Ptr<HTMLElement> HTMLElement::topmost_clicked_popover(GC::Ptr<DOM::Node> nod
 
 void HTMLElement::did_receive_focus()
 {
+    // NB: The images that use the image map of a focused area element paint its focus outline.
+    if (is_html_area_element()) {
+        HTMLImageElement::repaint_images_associated_with_area(*this);
+        return;
+    }
+
     if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
         return;
 
@@ -2797,6 +2925,11 @@ void HTMLElement::did_receive_focus()
 
 void HTMLElement::did_lose_focus()
 {
+    if (is_html_area_element()) {
+        HTMLImageElement::repaint_images_associated_with_area(*this);
+        return;
+    }
+
     if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
         return;
 
@@ -2819,8 +2952,7 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
     //    no longer in the same tree, then reset the form owner of removedNode.
     // FIXME: Follow the spec here.
     if (is_form_associated_element()) {
-        form_node_was_removed();
-        form_associated_element_was_removed(old_ancestor);
+        DOM::RustFFI::rust_html_form_associated_element_was_removed(this);
 
         // The control took its constraints out of the form and fieldsets it was under, and they
         // answer for `:valid`/`:invalid` on behalf of what is left.
@@ -2853,10 +2985,8 @@ void HTMLElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> o
     // 2. If movedNode is a form-associated element with a non-null form owner and movedNode and its form owner are no
     //    longer in the same tree, then reset the form owner of movedNode.
     // FIXME: Follow the spec here.
-    if (is_form_associated_element()) {
-        form_node_was_moved();
-        form_associated_element_was_moved(old_ancestor);
-    }
+    if (is_form_associated_element())
+        DOM::RustFFI::rust_html_form_associated_element_was_moved(this);
 
     // AD-HOC: Update inertness
     if (!has_attribute(HTML::AttributeNames::inert)) {
@@ -3312,6 +3442,15 @@ static GC::Ref<CSS::CSSStyleProperties> slider_track_style_without_native_appear
     return *style;
 }
 
+void HTMLElement::computed_properties_changed()
+{
+    // NB: libweb_rust keeps the shadow trees of progress and meter elements, see Rust/src/html/gauges.rs.
+    if (!is<HTMLMeterElement>(*this) && !is<HTMLProgressElement>(*this))
+        return;
+    if (auto* slider_track = DOM::RustFFI::rust_html_slider_track(this))
+        update_slider_track_style(static_cast<DOM::Element&>(*slider_track));
+}
+
 void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
 {
     auto style = computed_style();
@@ -3322,6 +3461,28 @@ void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
         slider_track.set_inline_style(nullptr);
     else
         set_own_inline_style(slider_track, slider_track_style_without_native_appearance());
+}
+
+GC::Ptr<DOM::EventTarget> HTMLElement::global_event_handlers_to_event_target(Utf16FlyString const& event_name)
+{
+    // NB: The event handlers of the Window-reflecting body element event handler set on a body or frameset element,
+    //     the one that document.body returns, are those of the window of its node document.
+    // AD-HOC: This is the window of the node document even where that document is not active, which determining the
+    //         target of an event handler has no target for.
+    if ((is<HTMLBodyElement>(*this) || is<HTMLFrameSetElement>(*this)) && DOM::is_window_reflecting_body_element_event_handler(event_name))
+        return document().window();
+    return *this;
+}
+
+void assign_slottables_if_needed(HTMLSlotElement const& slot)
+{
+    if (auto* shadow_root = as_if<DOM::ShadowRoot>(const_cast<HTMLSlotElement&>(slot).root()))
+        shadow_root->assign_slottables_if_needed();
+}
+
+GC::Ref<DOM::DocumentFragment> template_contents(HTMLTemplateElement const& template_element)
+{
+    return static_cast<DOM::DocumentFragment&>(*DOM::RustFFI::rust_html_template_contents(&template_element));
 }
 
 }

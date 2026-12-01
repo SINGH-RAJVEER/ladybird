@@ -39,6 +39,8 @@ use super::character_data::split_text_after_checking_offset;
 use super::character_data::substring_data as character_data_substring_data;
 use super::character_data::whole_text as text_whole_text;
 use super::clone::{CloneError, Cloning, clone_a_node};
+pub use super::collection::CollectionFilter;
+use super::collection::cached_collection;
 use super::event_listeners::callback_object_identity;
 use super::event_listeners::contains_matching_event_listener;
 use super::event_listeners::default_passive_value_of_type;
@@ -46,6 +48,7 @@ use super::event_listeners::remove_matching_event_listener;
 use super::event_target::EVENT_TARGET_IS_WINDOW;
 pub use super::event_target::EventTargetCell;
 use super::event_target::EventTargetRef;
+use super::hooks;
 pub use super::hooks::FallbackRegistry;
 pub use super::hooks::HookException;
 use super::id_map::get_an_element_by_id;
@@ -120,6 +123,7 @@ use super::remove::pre_remove as remove_pre_remove;
 use super::remove::remove;
 use super::replace::replace;
 use super::rooted_nodes::with_rooted_node_list;
+use super::slots;
 use super::slots::SHADOW_ROOT_CLONABLE;
 use super::slots::SHADOW_ROOT_DELEGATES_FOCUS;
 use super::slots::SHADOW_ROOT_SERIALIZABLE;
@@ -128,7 +132,18 @@ use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::strings::units_contain_ascii_string;
 use super::strings::units_equal_ascii;
+use crate::html::attr_associated;
+pub use crate::html::attr_associated::ReflectedElementAttribute;
+use crate::html::button;
+use crate::html::form_owner;
+use crate::html::gauges;
+use crate::html::hyperlink;
+use crate::html::label;
 use crate::html::legend;
+use crate::html::output;
+use crate::html::table;
+pub use crate::html::table::TableException;
+use crate::html::template;
 use crate::html::title;
 use crate::stage::MainThread;
 
@@ -602,6 +617,32 @@ pub unsafe fn whole_text(this: &NodeCell) -> ak::Utf16String {
     text_whole_text(&main_thread, node)
 }
 
+/// https://html.spec.whatwg.org/multipage/semantics.html#dom-base-href
+///
+/// # Safety
+///
+/// The node must be a live base element, and the call must be made on the main thread.
+pub unsafe fn base_element_href(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+
+    // 1. Let document be element's node document.
+    let document = element.document();
+
+    // 2. Let url be the value of the href attribute of this element, if it has one, and the empty string otherwise.
+    let href = ReflectedAttribute::short("href").expect("href is a short string");
+    let url = get_the_content_attribute(&mut main_thread, element, href)
+        .map_or_else(ak::Utf16String::default, |index| attribute_value_at(element, index));
+
+    // 3. Let urlRecord be the result of parsing url with document's fallback base URL, and document's character
+    //    encoding. (Thus, the base element isn't affected by other base elements or itself.)
+    // 4. If urlRecord is failure, return url.
+    // 5. Return the serialization of urlRecord.
+    hooks::parse_and_serialize_url_with_fallback_base_url(&mut main_thread, document, &url).unwrap_or(url)
+}
+
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-legend-form
 ///
 /// # Safety
@@ -610,11 +651,436 @@ pub unsafe fn whole_text(this: &NodeCell) -> ak::Utf16String {
 #[inline(always)]
 pub unsafe fn legend_element_form(this: &NodeCell) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+    let main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
     let legend = unsafe { NodeRef::from_cell(this, &main_thread) };
-    let form = legend::form(&mut main_thread, legend)?;
+    let form = legend::form(legend)?;
     Some(cell_of(this, form))
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fae-form
+///
+/// # Safety
+///
+/// The node must be a live listed form-associated element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn form_associated_element_form(this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    // Listed form-associated elements except for form-associated custom elements have a form IDL attribute, which, on
+    // getting, must return the element's form owner, or null if there isn't one.
+    let form = form_owner::form_owner(element)?;
+    Some(cell_of(this, form))
+}
+
+/// The getter steps of the IDL attribute of type Element? of the element that reflects `attribute`, which return the
+/// result of running its get the attr-associated element.
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+///
+/// # Safety
+///
+/// The node must be a live element whose interface has the IDL attribute, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn attr_associated_element(this: &NodeCell, attribute: ReflectedElementAttribute) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let associated = attr_associated::get_the_attr_associated_element(&main_thread, element, attribute)?;
+    Some(cell_of(this, associated))
+}
+
+/// The setter steps of the IDL attribute of type Element? of the element that reflects `attribute`, given `value`.
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+///
+/// # Safety
+///
+/// The nodes must be live, `this` an element whose interface has the IDL attribute, `value` an element, and the call
+/// must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_attr_associated_element(
+    this: &NodeCell,
+    attribute: ReflectedElementAttribute,
+    value: Option<&NodeCell>,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live.
+    let (element, value) = unsafe {
+        (
+            NodeRef::from_cell(this, &main_thread),
+            value.map(|value| NodeRef::from_cell(value, &main_thread)),
+        )
+    };
+    attr_associated::set_the_attr_associated_element(&mut main_thread, element, attribute, value);
+}
+
+pub use crate::html::button::ButtonMember;
+
+/// The value of the member `member` of `this`, a button element.
+///
+/// # Safety
+///
+/// The node must be a live button element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn button_member(this: &NodeCell, member: ButtonMember) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    button::member(&main_thread, element, member)
+}
+
+/// Sets the member `member` of `this`, a button element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live button element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_button_member(this: &NodeCell, member: ButtonMember, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    button::set_member(&mut main_thread, element, member, value);
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-label-control
+///
+/// # Safety
+///
+/// The node must be a live label element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn label_element_control(this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let label = unsafe { NodeRef::from_cell(this, &main_thread) };
+    // The control IDL attribute must return the label element's labeled control, if any, or null if there isn't one.
+    let control = label::control(&main_thread, label)?;
+    Some(cell_of(this, control))
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-label-form
+///
+/// # Safety
+///
+/// The node must be a live label element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn label_element_form(this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let label = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let form = label::form(&main_thread, label)?;
+    Some(cell_of(this, form))
+}
+
+/// The collection rooted at `this` with the filter `filter`, which `this` keeps and returns each time, as the start of
+/// its cell, a Bindings::GCAllocatedWrappable.
+///
+/// # Safety
+///
+/// The node must be live, the filter one that a collection that the node keeps can have, and the call must be made on
+/// the main thread.
+#[inline(always)]
+pub unsafe fn kept_collection(this: &NodeCell, filter: CollectionFilter) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let root = unsafe { NodeRef::from_cell(this, &main_thread) };
+    cached_collection(&mut main_thread, root, filter).cast()
+}
+
+/// A child of a table that a member of HTMLTableElement gets, sets, creates or deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableChild {
+    Caption,
+    THead,
+    TFoot,
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-caption
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-thead
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-tfoot
+///
+/// # Safety
+///
+/// The node must be a live table element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn table_child(this: &NodeCell, child: TableChild) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let table_element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let child = match child {
+        TableChild::Caption => table::caption(table_element),
+        TableChild::THead => table::t_head(&main_thread, table_element),
+        TableChild::TFoot => table::t_foot(&main_thread, table_element),
+    }?;
+    Some(cell_of(this, child))
+}
+
+/// The setters of the caption, tHead and tFoot attributes.
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-caption
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-thead
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-tfoot
+///
+/// # Safety
+///
+/// The nodes must be live, `this` a table element, the value an element of the interface of the attribute, and the call
+/// must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_table_child(
+    this: &NodeCell,
+    child: TableChild,
+    value: Option<&NodeCell>,
+) -> Result<(), TableException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live.
+    let (table_element, value) = unsafe {
+        (
+            NodeRef::from_cell(this, &main_thread),
+            value.map(|value| NodeRef::from_cell(value, &main_thread)),
+        )
+    };
+    match child {
+        TableChild::Caption => table::set_caption(&mut main_thread, table_element, value),
+        TableChild::THead => table::set_t_head(&mut main_thread, table_element, value),
+        TableChild::TFoot => table::set_t_foot(&mut main_thread, table_element, value),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-createcaption
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-createthead
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-createtfoot
+///
+/// # Safety
+///
+/// The node must be a live table element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_table_child(this: &NodeCell, child: TableChild) -> Result<&NodeCell, TableException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let table_element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let child = match child {
+        TableChild::Caption => table::create_caption(&mut main_thread, table_element),
+        TableChild::THead => table::create_t_head(&mut main_thread, table_element),
+        TableChild::TFoot => table::create_t_foot(&mut main_thread, table_element),
+    }?;
+    Ok(cell_of(this, child))
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-deletecaption
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-deletethead
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-deletetfoot
+///
+/// # Safety
+///
+/// The node must be a live table element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn delete_table_child(this: &NodeCell, child: TableChild) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let table_element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    match child {
+        TableChild::Caption => table::delete_caption(&mut main_thread, table_element),
+        TableChild::THead => table::delete_t_head(&mut main_thread, table_element),
+        TableChild::TFoot => table::delete_t_foot(&mut main_thread, table_element),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-createtbody
+///
+/// # Safety
+///
+/// The node must be a live table element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_t_body(this: &NodeCell) -> Result<&NodeCell, TableException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let table_element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let tbody = table::create_t_body(&mut main_thread, table_element)?;
+    Ok(cell_of(this, tbody))
+}
+
+/// The element whose rows insertRow() and deleteRow() work on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsOf {
+    Table,
+    Section,
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-insertrow
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-tbody-insertrow
+///
+/// # Safety
+///
+/// The node must be a live element of the kind `rows_of` says, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn insert_row(this: &NodeCell, rows_of: RowsOf, index: i32) -> Result<&NodeCell, TableException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let node = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let row = match rows_of {
+        RowsOf::Table => table::insert_row_into_table(&mut main_thread, node, index),
+        RowsOf::Section => table::insert_row_into_section(&mut main_thread, node, index),
+    }?;
+    Ok(cell_of(this, row))
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-table-deleterow
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-tbody-deleterow
+///
+/// # Safety
+///
+/// The node must be a live element of the kind `rows_of` says, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn delete_row(this: &NodeCell, rows_of: RowsOf, index: i32) -> Result<(), TableException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let node = unsafe { NodeRef::from_cell(this, &main_thread) };
+    match rows_of {
+        RowsOf::Table => table::delete_row_from_table(&mut main_thread, node, index),
+        RowsOf::Section => table::delete_row_from_section(&mut main_thread, node, index),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-insertcell
+///
+/// # Safety
+///
+/// The node must be a live tr element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn insert_cell(this: &NodeCell, index: i32) -> Result<&NodeCell, TableException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let row = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let cell = table::insert_cell(&mut main_thread, row, index)?;
+    Ok(cell_of(this, cell))
+}
+
+/// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-deletecell
+///
+/// # Safety
+///
+/// The node must be a live tr element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn delete_cell(this: &NodeCell, index: i32) -> Result<(), TableException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let row = unsafe { NodeRef::from_cell(this, &main_thread) };
+    table::delete_cell(&mut main_thread, row, index)
+}
+
+/// An index of a table's row or cell that an attribute tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableIndex {
+    /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-rowindex
+    RowIndex,
+    /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-sectionrowindex
+    SectionRowIndex,
+    /// https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-cellindex
+    CellIndex,
+}
+
+/// The rowIndex and sectionRowIndex attributes of a tr element, and the cellIndex attribute of a table cell.
+///
+/// # Safety
+///
+/// The node must be a live element of the interface of the attribute, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn table_index(this: &NodeCell, index: TableIndex) -> i32 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let node = unsafe { NodeRef::from_cell(this, &main_thread) };
+    match index {
+        TableIndex::RowIndex => table::row_index(&main_thread, node),
+        TableIndex::SectionRowIndex => table::section_row_index(&main_thread, node),
+        TableIndex::CellIndex => table::cell_index(node),
+    }
+}
+
+/// The nodes that the assignedNodes() method of `this`, a slot, returns, each passed to `callback` in order, or those
+/// of them that are elements, for assignedElements(), where `elements_only` says so.
+/// https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assignednodes
+/// https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assignedelements
+///
+/// # Safety
+///
+/// The node must be a live slot, and the call must be made on the main thread. `callback` may not call into C++.
+#[inline(always)]
+pub unsafe fn slot_element_assigned_nodes<'a>(
+    this: &'a NodeCell,
+    flatten: bool,
+    elements_only: bool,
+    mut callback: impl FnMut(&'a NodeCell),
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let slot = unsafe { NodeRef::from_cell(this, &main_thread) };
+    slots::for_each_assigned_node(&mut main_thread, slot, flatten, |node| {
+        // NB: assignedElements() filters the nodes to contain only Element nodes.
+        if !elements_only || node.is_element() {
+            callback(cell_of(this, node));
+        }
+    });
+}
+
+/// https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assign
+///
+/// # Safety
+///
+/// The node must be a live slot, the nodes of `nodes` live elements and Text nodes that stay alive for the call, and
+/// the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn slot_element_assign(this: &NodeCell, nodes: &[&NodeCell]) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live.
+    let (slot, nodes) = unsafe {
+        (
+            NodeRef::from_cell(this, &main_thread),
+            nodes
+                .iter()
+                .map(|&node| NodeRef::from_cell(node, &main_thread))
+                .collect::<Vec<_>>(),
+        )
+    };
+    slots::assign(&mut main_thread, slot, &nodes);
+}
+
+/// https://html.spec.whatwg.org/multipage/scripting.html#dom-template-content
+///
+/// # Safety
+///
+/// The node must be a live template element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn template_element_content(this: &NodeCell) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let template = unsafe { NodeRef::from_cell(this, &main_thread) };
+    // 1. Assert: this's template contents is not a ShadowRoot node.
+    let contents = template::template_contents(template);
+    assert!(
+        !contents.is_shadow_root(),
+        "the template contents of a template element in a tree is no shadow root"
+    );
+    // 2. Return this's template contents.
+    cell_of(this, contents)
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#dom-title-text
@@ -645,6 +1111,260 @@ pub unsafe fn set_title_element_text(this: &NodeCell, value: &ak::Utf16String) {
     // SAFETY: The value lives for the call.
     let value = unsafe { BorrowedString::from_raw(value.raw_identity()) };
     title::set_text(&mut main_thread, element, value);
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-htmlfor, as the start of the cell of the
+/// DOMTokenList, which the element keeps alive.
+///
+/// # Safety
+///
+/// The node must be a live output element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn output_element_html_for(this: &NodeCell) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    output::html_for(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-defaultvalue
+///
+/// # Safety
+///
+/// The node must be a live output element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn output_element_default_value(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    output::default_value(&main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-defaultvalue
+///
+/// # Safety
+///
+/// The node must be a live output element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_output_element_default_value(this: &NodeCell, value: &ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    output::set_default_value(&mut main_thread, element, value);
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-value
+///
+/// # Safety
+///
+/// The node must be a live output element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn output_element_value(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    output::value(&main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-value
+///
+/// # Safety
+///
+/// The node must be a live output element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_output_element_value(this: &NodeCell, value: &ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    output::set_value(&mut main_thread, element, value);
+}
+
+/// A member of HyperlinkElementUtils or HTMLHyperlinkElementUtils that reads or writes the url of an element that
+/// creates hyperlinks.
+pub use crate::html::gauges::MeterMember;
+pub use crate::html::gauges::ProgressMember;
+
+/// The value of the member `member` of `this`, a meter element.
+///
+/// # Safety
+///
+/// The node must be a live meter element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn meter_member(this: &NodeCell, member: MeterMember) -> f64 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let meter = unsafe { NodeRef::from_cell(this, &main_thread) };
+    gauges::meter_member(&main_thread, meter, member)
+}
+
+/// Sets the member `member` of `this`, a meter element, to `value`, which `serialize` serializes.
+///
+/// # Safety
+///
+/// The node must be a live meter element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_meter_member(
+    this: &NodeCell,
+    member: MeterMember,
+    value: f64,
+    serialize: impl FnOnce(f64) -> ak::Utf16String,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let meter = unsafe { NodeRef::from_cell(this, &main_thread) };
+    gauges::set_meter_member(&mut main_thread, meter, member, value, serialize);
+}
+
+/// The value of the member `member` of `this`, a progress element.
+///
+/// # Safety
+///
+/// The node must be a live progress element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn progress_member(this: &NodeCell, member: ProgressMember) -> f64 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let progress = unsafe { NodeRef::from_cell(this, &main_thread) };
+    gauges::progress_member(&main_thread, progress, member)
+}
+
+/// Sets the member `member` of `this`, a progress element, to `value`, which `serialize` serializes.
+///
+/// # Safety
+///
+/// The node must be a live progress element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_progress_member(
+    this: &NodeCell,
+    member: ProgressMember,
+    value: f64,
+    serialize: impl FnOnce(f64) -> ak::Utf16String,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let progress = unsafe { NodeRef::from_cell(this, &main_thread) };
+    gauges::set_progress_member(&mut main_thread, progress, member, value, serialize);
+}
+
+/// https://html.spec.whatwg.org/multipage/links.html#api-for-a-and-area-elements
+#[derive(Clone, Copy)]
+pub enum HyperlinkMember {
+    Href,
+    Origin,
+    Protocol,
+    Username,
+    Password,
+    Host,
+    Hostname,
+    Port,
+    Pathname,
+    Search,
+    Hash,
+}
+
+/// The value of the member `member` of `this`, an element that creates hyperlinks.
+///
+/// # Safety
+///
+/// The node must be a live a, area, SVG a or MathML a element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn hyperlink_member(this: &NodeCell, member: HyperlinkMember) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let getter = match member {
+        HyperlinkMember::Href => hyperlink::href,
+        HyperlinkMember::Origin => hyperlink::origin,
+        HyperlinkMember::Protocol => hyperlink::protocol,
+        HyperlinkMember::Username => hyperlink::username,
+        HyperlinkMember::Password => hyperlink::password,
+        HyperlinkMember::Host => hyperlink::host,
+        HyperlinkMember::Hostname => hyperlink::hostname,
+        HyperlinkMember::Port => hyperlink::port,
+        HyperlinkMember::Pathname => hyperlink::pathname,
+        HyperlinkMember::Search => hyperlink::search,
+        HyperlinkMember::Hash => hyperlink::hash,
+    };
+    getter(&mut main_thread, element)
+}
+
+/// Sets the member `member` of `this`, an element that creates hyperlinks, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live a, area, SVG a or MathML a element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_hyperlink_member(this: &NodeCell, member: HyperlinkMember, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let setter = match member {
+        HyperlinkMember::Href => return hyperlink::set_href(&mut main_thread, element, value),
+        HyperlinkMember::Origin => unreachable!("origin is read only"),
+        HyperlinkMember::Protocol => hyperlink::set_protocol,
+        HyperlinkMember::Username => hyperlink::set_username,
+        HyperlinkMember::Password => hyperlink::set_password,
+        HyperlinkMember::Host => hyperlink::set_host,
+        HyperlinkMember::Hostname => hyperlink::set_hostname,
+        HyperlinkMember::Port => hyperlink::set_port,
+        HyperlinkMember::Pathname => hyperlink::set_pathname,
+        HyperlinkMember::Search => hyperlink::set_search,
+        HyperlinkMember::Hash => hyperlink::set_hash,
+    };
+    setter(&mut main_thread, element, &value);
+}
+
+/// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-rellist
+///
+/// # Safety
+///
+/// The node must be a live a or area element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn hyperlink_element_rel_list(this: &NodeCell) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    hyperlink::rel_list(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
+///
+/// # Safety
+///
+/// The node must be a live a element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn anchor_element_text(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    hyperlink::text(&main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
+///
+/// # Safety
+///
+/// The node must be a live a element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_anchor_element_text(this: &NodeCell, value: &ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    hyperlink::set_text(&mut main_thread, element, value);
 }
 
 /// https://dom.spec.whatwg.org/#dom-processinginstruction-target

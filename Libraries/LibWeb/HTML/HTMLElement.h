@@ -22,6 +22,10 @@
 
 namespace Web::HTML {
 
+// The categories of HTML elements that each class of nodes puts its elements in, by class id, a
+// DOM::RustFFI::HTML_ELEMENT_* bit each. See Rust/src/dom/element_kind_facts.rs.
+extern "C" WEB_API Array<u8, DOM::node_class_id_count> const ladybird_html_element_categories;
+
 // https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
 enum class ContentEditableState : u8 {
     True,
@@ -142,10 +146,37 @@ public:
     };
     static bool fire_a_synthetic_pointer_event(Utf16FlyString const& type, DOM::Element& target, NotTrusted not_trusted, u32 modifiers = 0);
 
+    // NB: A form-associated custom element is in the categories of form-associated elements but for that of
+    //     autocapitalize-and-autocorrect inheriting elements, and its class is in none of them.
+    // https://html.spec.whatwg.org/multipage/forms.html#form-associated-element
+    bool is_form_associated_element() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_FORM_ASSOCIATED) || is_form_associated_custom_element(); }
+
+    // https://html.spec.whatwg.org/multipage/forms.html#category-listed
+    bool is_listed() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_LISTED) || is_form_associated_custom_element(); }
+
+    // https://html.spec.whatwg.org/multipage/forms.html#category-submit
+    bool is_submittable() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_SUBMITTABLE) || is_form_associated_custom_element(); }
+
+    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
+    bool is_resettable() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_RESETTABLE) || is_form_associated_custom_element(); }
+
+    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
+    bool is_autocapitalize_and_autocorrect_inheriting() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_AUTOCAPITALIZE_AND_AUTOCORRECT_INHERITING); }
+
     // https://html.spec.whatwg.org/multipage/forms.html#category-label
-    virtual bool is_labelable() const { return is_form_associated_custom_element(); }
+    bool is_labelable() const
+    {
+        if (has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_LABELABLE))
+            return true;
+        if (has_class_category(DOM::RustFFI::HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE))
+            return input_element_is_labelable();
+        return is_form_associated_custom_element();
+    }
 
     GC::Ptr<DOM::NodeList> labels();
+
+    // Has the painted output of this form-associated element follow its disabled state, which may have changed.
+    void disabled_state_may_have_changed();
 
     virtual Optional<ARIA::Role> default_role() const override;
     virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const override;
@@ -192,15 +223,21 @@ public:
     virtual bool is_valid_command(Utf16View) { return false; }
     virtual void command_steps(DOM::Element&, Utf16View) { }
 
-    bool is_form_associated_custom_element() const;
+    // An autonomous custom element is called a form-associated custom element if the element is associated with a
+    // custom element definition whose form-associated field is set to true.
+    bool is_form_associated_custom_element() const { return has_element_core_flag(DOM::RustFFI::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM); }
 
     // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
-    virtual bool uses_button_layout() const { return false; }
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-button-element-2:button-layout-2
+    virtual bool uses_button_layout() const { return is_html_button_element(); }
 
     // https://drafts.csswg.org/css-ui/#devolvable
-    // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
-    // When an element uses button layout, it is a devolvable widget [...]
-    virtual bool is_devolvable_widget() const { return uses_button_layout(); }
+    bool is_devolvable_widget() const
+    {
+        if (has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_DEVOLVABLE_WIDGET))
+            return true;
+        return has_class_category(DOM::RustFFI::HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE) && input_element_is_devolvable_widget();
+    }
 
     WebIDL::UnsignedLong computed_heading_level() const;
     WebIDL::UnsignedLong computed_heading_offset() const;
@@ -221,11 +258,17 @@ protected:
 
     static void set_own_inline_style(DOM::Element&, CSS::CSSStyleProperties const& defaults);
 
+    virtual void computed_properties_changed() override;
+
+private:
     // Gives the slider track of a progress or meter element the style of the element's appearance.
     void update_slider_track_style(DOM::Element& slider_track) const;
 
-private:
     friend struct DOM::RustElementObjectHooks;
+
+    bool has_class_category(u8 category) const { return ladybird_html_element_categories.data()[to_underlying(node_class_id())] & category; }
+    bool input_element_is_labelable() const;
+    bool input_element_is_devolvable_widget() const;
 
     struct RareData;
     virtual OwnPtr<DOM::Node::RareData> create_rare_data() const override;
@@ -241,7 +284,7 @@ private:
     virtual HTMLElement& form_associated_element_to_html_element() override { return *this; }
 
     // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) override { return *this; }
+    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name) override;
     virtual void did_receive_focus() override;
     virtual void did_lose_focus() override;
 
@@ -271,5 +314,9 @@ private:
     // https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
     bool m_popover_showing_or_hiding { false };
 };
+
+// https://html.spec.whatwg.org/multipage/scripting.html#template-contents, which libweb_rust keeps, see
+// Rust/src/html/template.rs.
+WEB_API GC::Ref<DOM::DocumentFragment> template_contents(HTMLTemplateElement const&);
 
 }

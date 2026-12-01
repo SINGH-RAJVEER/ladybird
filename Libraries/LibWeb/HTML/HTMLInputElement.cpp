@@ -14,6 +14,7 @@
  */
 
 #include <AK/NeverDestroyed.h>
+#include <LibCore/MimeData.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/DecodedImageFrame.h>
@@ -34,8 +35,6 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/ColorFunctionStyleValue.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
@@ -75,7 +74,6 @@
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
-#include <LibWebCommon/MimeSniff/Resource.h>
 
 namespace {
 
@@ -109,6 +107,14 @@ static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16F
 HTMLInputElement::HTMLInputElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
 {
+    // NB: The element keeps its type attribute state in its core, which libweb_rust reads, see
+    //     Rust/src/dom/element_core.rs.
+    static_assert(to_underlying(TypeAttributeState::Hidden) == DOM::RustFFI::INPUT_TYPE_STATE_HIDDEN);
+    static_assert(to_underlying(TypeAttributeState::SubmitButton) == DOM::RustFFI::INPUT_TYPE_STATE_SUBMIT_BUTTON);
+    static_assert(to_underlying(TypeAttributeState::ImageButton) == DOM::RustFFI::INPUT_TYPE_STATE_IMAGE_BUTTON);
+    static_assert(to_underlying(TypeAttributeState::ResetButton) == DOM::RustFFI::INPUT_TYPE_STATE_RESET_BUTTON);
+    static_assert(to_underlying(TypeAttributeState::Button) == DOM::RustFFI::INPUT_TYPE_STATE_BUTTON);
+    set_class_state(to_underlying(TypeAttributeState::Text));
 }
 
 HTMLInputElement::~HTMLInputElement() = default;
@@ -343,7 +349,7 @@ GC::Ptr<FileAPI::FileList> HTMLInputElement::files()
     // On getting, if the IDL attribute applies, it must return a FileList object that represents the current selected files.
     //  The same object must be returned until the list of selected files changes.
     // If the IDL attribute does not apply, then it must instead return null.
-    if (m_type != TypeAttributeState::FileUpload)
+    if (type_state() != TypeAttributeState::FileUpload)
         return nullptr;
 
     if (!m_selected_files)
@@ -355,7 +361,7 @@ GC::Ptr<FileAPI::FileList> HTMLInputElement::files()
 void HTMLInputElement::set_files(GC::Ptr<FileAPI::FileList> files)
 {
     // 1. If the IDL attribute does not apply or the given value is null, then return.
-    if (m_type != TypeAttributeState::FileUpload || files == nullptr)
+    if (type_state() != TypeAttributeState::FileUpload || files == nullptr)
         return;
 
     // 2. Replace the element's selected files with the given value.
@@ -494,7 +500,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::show_picker()
     // NOTE: File and Color inputs are exempted from this check for historical reason: their input activation behavior also shows their pickers,
     //       and has never been guarded by an origin check.
     if (!relevant_settings_object(*this).origin().is_same_origin(relevant_settings_object(*this).top_level_origin.value())
-        && m_type != TypeAttributeState::FileUpload && m_type != TypeAttributeState::Color) {
+        && type_state() != TypeAttributeState::FileUpload && type_state() != TypeAttributeState::Color) {
         return WebIDL::SecurityError::create("Cross origin pickers are not allowed"_utf16);
     }
 
@@ -666,13 +672,17 @@ void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, Multi
     for (auto& selected_file : selected_files) {
         auto contents = selected_file.take_contents();
 
-        auto mime_type = MimeSniff::Resource::sniff(contents);
-
         // FIXME: The FileAPI should use ByteString for file names.
         auto file_name = selected_file.name();
 
+        // INTEROP: Other engines take the type of a selected file from its name, and leave it empty when the name does
+        //          not say. Sniffing the contents would type an SVG image as text/plain.
+        auto mime_type = Core::guess_mime_type_based_on_filename(file_name.to_utf8());
+        if (mime_type == "application/octet-stream"sv || mime_type.starts_with("extra/"sv))
+            mime_type = {};
+
         // FIXME: Fill in other fields (e.g. last_modified).
-        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.essence().bytes()));
+        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.bytes()));
         files->add_file(file);
     }
 
@@ -735,7 +745,7 @@ Utf16String HTMLInputElement::value() const
 
 Optional<Utf16String> HTMLInputElement::optional_value() const
 {
-    switch (m_type) {
+    switch (type_state()) {
     // https://html.spec.whatwg.org/multipage/input.html#submit-button-state-(type=submit):concept-fe-optional-value
     case TypeAttributeState::SubmitButton:
         // The element's optional value is the value of the element's value attribute, if there is one; otherwise null.
@@ -743,6 +753,23 @@ Optional<Utf16String> HTMLInputElement::optional_value() const
     default:
         VERIFY_NOT_REACHED();
     }
+}
+
+// https://infra.spec.whatwg.org/#strip-newlines
+static Utf16String strip_newlines(Utf16View value)
+{
+    if (!value.contains('\r') && !value.contains('\n'))
+        return Utf16String::from_utf16(value);
+
+    Utf16StringBuilder builder;
+
+    for (size_t i = 0; i < value.length_in_code_units(); ++i) {
+        auto code_unit = value.code_unit_at(i);
+        if (code_unit != '\r' && code_unit != '\n')
+            builder.append_code_unit(code_unit);
+    }
+
+    return builder.to_string();
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
@@ -755,8 +782,13 @@ Utf16String HTMLInputElement::relevant_value() const
     return value();
 }
 
-WebIDL::ExceptionOr<void> HTMLInputElement::set_relevant_value(Utf16View value)
+WebIDL::ExceptionOr<void> HTMLInputElement::set_relevant_value(Utf16View raw_value)
 {
+    // AD-HOC: A single-line text control can not hold line breaks, so strip them from the raw text buffer as well.
+    //         Otherwise, offsets into the relevant value would count line breaks that the value does not have.
+    auto stripped_value = strip_newlines(raw_value);
+    auto value = stripped_value.utf16_view();
+
     if (m_text_node)
         m_text_node->set_data(value);
 
@@ -858,7 +890,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::set_value(Utf16View value)
     return {};
 }
 
-void HTMLInputElement::clear_search_value(Badge<HTMLButtonElement>)
+void HTMLInputElement::clear_search_value()
 {
     if (type_state() != TypeAttributeState::Search || !is_mutable() || m_value.is_empty())
         return;
@@ -1018,7 +1050,7 @@ void HTMLInputElement::update_text_input_shadow_tree()
     update_text_input_decorations();
     update_date_time_fields();
 
-    if (m_type == TypeAttributeState::Number && m_up_button_element && m_down_button_element) {
+    if (type_state() == TypeAttributeState::Number && m_up_button_element && m_down_button_element) {
         // The `textfield` appearance is used to hide the stepper buttons.
         if (auto style = computed_style(); style && style->appearance() == CSS::Appearance::Textfield) {
             set_own_inline_style(*m_up_button_element, stepper_button_style_when_hidden());
@@ -1033,7 +1065,7 @@ void HTMLInputElement::update_text_input_shadow_tree()
 // https://html.spec.whatwg.org/multipage/input.html#the-input-element:attr-input-readonly-3
 bool HTMLInputElement::is_allowed_to_be_readonly() const
 {
-    switch (m_type) {
+    switch (type_state()) {
     case HTML::HTMLInputElement::TypeAttributeState::Text:
     case HTML::HTMLInputElement::TypeAttributeState::Search:
     case HTML::HTMLInputElement::TypeAttributeState::Telephone:
@@ -1828,8 +1860,8 @@ void HTMLInputElement::did_receive_focus()
     web_authentication_field_received_focus(document().last_focus_trigger());
 
     if (!m_date_time_fields.is_empty()) {
-        // NB: Keyboard focus starts at the first field; a click picks the field it lands on.
-        if (document().last_focus_trigger() == FocusTrigger::Key)
+        // NB: Focus starts at the first field, unless a click picked the field it lands on.
+        if (document().last_focus_trigger() != FocusTrigger::Click)
             m_active_date_time_field = 0;
         m_date_time_field_typed_digits = 0;
         update_date_time_field_elements();
@@ -1874,9 +1906,17 @@ void HTMLInputElement::did_lose_focus()
         commit_pending_changes();
 }
 
-void HTMLInputElement::form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void HTMLInputElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
-    PopoverTargetAttributes::associated_attribute_changed(name, value, namespace_);
+    Base::attribute_changed(name, old_value, value, namespace_);
+    if (namespace_.has_value())
+        return;
+
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:concept-element-attributes-change-ext
+    // 1. If localName is not attr or namespace is not null, then return.
+    // 2. Set element's explicitly set attr-element to null.
+    if (name == HTML::AttributeNames::popovertarget)
+        DOM::RustFFI::rust_html_clear_explicitly_set_attr_element(this, DOM::RustFFI::ReflectedElementAttribute::PopoverTarget);
 
     if (name == HTML::AttributeNames::checked) {
         // https://html.spec.whatwg.org/multipage/input.html#the-input-element:concept-input-checked-dirty-2
@@ -1889,7 +1929,7 @@ void HTMLInputElement::form_associated_element_attribute_changed(Utf16FlyString 
         }
     } else if (name == HTML::AttributeNames::type) {
         auto new_type_attribute_state = parse_type_attribute(value.has_value() ? value->utf16_view() : u""sv);
-        type_attribute_changed(m_type, new_type_attribute_state);
+        type_attribute_changed(type_state(), new_type_attribute_state);
 
         // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):the-input-element-4
         // the input element's type attribute is changed back to the Image Button state, and the src attribute is present,
@@ -2025,7 +2065,7 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
     }
 
     // 4. Update the element's rendering and behavior to the new state's.
-    m_type = new_state;
+    set_class_state(to_underlying(new_state));
     m_search_clear_button = nullptr;
     // NB: Which box the element gets depends on its state.
     set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLInputElementTypeAttribute);
@@ -2198,7 +2238,7 @@ HTMLInputElement::TypeAttributeState HTMLInputElement::parse_type_attribute(Utf1
 Utf16FlyString HTMLInputElement::type() const
 {
     // FIXME: This should probably be `Reflect` in the IDL.
-    switch (m_type) {
+    switch (type_state()) {
 #define __ENUMERATE_HTML_INPUT_TYPE_ATTRIBUTE(keyword, state) \
     case TypeAttributeState::state:                           \
         return keyword##_utf16_fly_string;
@@ -2379,18 +2419,7 @@ Utf16String HTMLInputElement::serialize_a_color_well_control_color(CSS::StyleVal
 Utf16String HTMLInputElement::value_sanitization_algorithm(Utf16View value) const
 {
     auto strip_newlines = [&]() {
-        if (!value.contains('\r') && !value.contains('\n'))
-            return Utf16String::from_utf16(value);
-
-        Utf16StringBuilder builder;
-
-        for (size_t i = 0; i < value.length_in_code_units(); ++i) {
-            auto code_unit = value.code_unit_at(i);
-            if (code_unit != '\r' && code_unit != '\n')
-                builder.append_code_unit(code_unit);
-        }
-
-        return builder.to_string();
+        return HTML::strip_newlines(value);
     };
 
     auto strip_newlines_and_trim = [&]() {
@@ -2659,8 +2688,10 @@ void HTMLInputElement::update_radio_button_group_registration()
     CSS::Invalidation::invalidate_style_after_validity_change(*this);
 }
 
-void HTMLInputElement::form_associated_element_was_inserted()
+void HTMLInputElement::inserted()
 {
+    Base::inserted();
+
     // NB: The user-agent shadow tree is rendering state. It is created when a connected control first participates in
     //     a style update, before computed properties are assigned. Creating it in the insertion steps would also
     //     materialize controls in detached and short-lived trees.
@@ -2673,21 +2704,24 @@ void HTMLInputElement::form_associated_element_was_inserted()
     // NB: Registering the element with its radio button group sets the checkedness of the other elements in the
     //     group to false.
     update_radio_button_group_registration();
+
+    // NB: Whether the placeholder shows can have changed while the element was inserted.
+    CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
 }
 
-void HTMLInputElement::form_associated_element_was_removed(DOM::Node* old_parent)
+void HTMLInputElement::removed_from(IsSubtreeRoot is_subtree_root, DOM::Node* old_ancestor, DOM::Node& old_root)
 {
-    FormAssociatedElement::form_associated_element_was_removed(old_parent);
+    Base::removed_from(is_subtree_root, old_ancestor, old_root);
     update_radio_button_group_registration();
 }
 
-void HTMLInputElement::form_associated_element_was_moved(GC::Ptr<DOM::Node> old_parent)
+void HTMLInputElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> old_ancestor)
 {
-    FormAssociatedElement::form_associated_element_was_moved(old_parent);
+    Base::moved_from(is_subtree_root, old_ancestor);
     update_radio_button_group_registration();
 }
 
-void HTMLInputElement::form_associated_element_form_owner_changed()
+void HTMLInputElement::form_owner_changed()
 {
     update_radio_button_group_registration();
 }
@@ -2699,77 +2733,6 @@ EventResult HTMLInputElement::handle_return_key(Utf16FlyString const&)
     else
         commit_pending_changes();
     return EventResult::Handled;
-}
-
-bool HTMLInputElement::is_presentational_hint(Utf16FlyString const& name) const
-{
-    if (Base::is_presentational_hint(name))
-        return true;
-
-    if (type_state() != TypeAttributeState::ImageButton)
-        return false;
-
-    return first_is_one_of(name,
-        HTML::AttributeNames::align,
-        HTML::AttributeNames::border,
-        HTML::AttributeNames::height,
-        HTML::AttributeNames::hspace,
-        HTML::AttributeNames::vspace,
-        HTML::AttributeNames::width);
-}
-
-void HTMLInputElement::apply_presentational_hints(Vector<CSS::StyleProperty>& properties) const
-{
-    Base::apply_presentational_hints(properties);
-
-    if (type_state() != TypeAttributeState::ImageButton)
-        return;
-
-    for_each_attribute([&](Utf16FlyString const& name, Utf16View value) {
-        if (name == HTML::AttributeNames::align) {
-            // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
-            // When an embed, iframe, img, or object element, or an input element whose type attribute is in the Image Button state,
-            // has an align attribute whose value is an ASCII case-insensitive match for the string "center" or the string "middle",
-            // the user agent is expected to act as if the element's 'vertical-align' property was set to a value that aligns the
-            // vertical middle of the element with the parent element's baseline.
-            if (value.equals_ignoring_ascii_case(u"center"sv) || value.equals_ignoring_ascii_case(u"middle"sv))
-                properties.append({ .property_id = CSS::PropertyID::VerticalAlign, .value = CSS::KeywordStyleValue::create(CSS::Keyword::LibwebBaselineMiddle) });
-        } else if (name == HTML::AttributeNames::border) {
-            if (auto parsed_value = parse_non_negative_integer(value); parsed_value.has_value()) {
-                auto width_style_value = CSS::LengthStyleValue::create(CSS::Length::make_px(*parsed_value));
-                properties.append({ .property_id = CSS::PropertyID::BorderTopWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftWidth, .value = width_style_value });
-
-                auto border_style_value = CSS::KeywordStyleValue::create(CSS::Keyword::Solid);
-                properties.append({ .property_id = CSS::PropertyID::BorderTopStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftStyle, .value = border_style_value });
-            }
-        } else if (name == HTML::AttributeNames::height) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::Height, .value = *parsed_value });
-            }
-        }
-        // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images:maps-to-the-dimension-property
-        else if (name == HTML::AttributeNames::hspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginLeft, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginRight, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::vspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginTop, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginBottom, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::width) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::Width, .value = *parsed_value });
-            }
-        }
-    });
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#the-input-element%3Aconcept-node-clone-ext
@@ -3940,23 +3903,6 @@ Optional<ARIA::Role> HTMLInputElement::default_role() const
     return {};
 }
 
-bool HTMLInputElement::is_button() const
-{
-    // https://html.spec.whatwg.org/multipage/input.html#submit-button-state-(type=submit):concept-button
-    // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):concept-button
-    // https://html.spec.whatwg.org/multipage/input.html#reset-button-state-(type=reset):concept-button
-    // https://html.spec.whatwg.org/multipage/input.html#button-state-(type=button):concept-button
-    return type_state() == TypeAttributeState::SubmitButton
-        || type_state() == TypeAttributeState::ImageButton
-        || type_state() == TypeAttributeState::ResetButton
-        || type_state() == TypeAttributeState::Button;
-}
-
-bool HTMLInputElement::is_submit_button() const
-{
-    return is_submit_button(type_state());
-}
-
 bool HTMLInputElement::is_submit_button(TypeAttributeState type_state)
 {
     // https://html.spec.whatwg.org/multipage/input.html#submit-button-state-(type=submit):concept-submit-button
@@ -3994,7 +3940,7 @@ bool HTMLInputElement::has_activation_behavior() const
     //     For compatibility with other browsers, let plain input buttons yield
     //     to ancestors.
     if (type_state() == TypeAttributeState::Button
-        && !PopoverTargetAttributes::get_the_popover_target_element(const_cast<HTMLInputElement&>(*this)))
+        && !DOM::RustFFI::rust_html_popover_target_element(this))
         return false;
 
     return true;
@@ -4006,7 +3952,7 @@ void HTMLInputElement::activation_behavior(DOM::Event const& event)
     // The activation behavior for input elements are these steps:
 
     // 1. If element is not mutable, and element's type attribute is neither in the Checkbox nor in the Radio state, then return.
-    if (!is_mutable() && !first_is_one_of(m_type, TypeAttributeState::Checkbox, TypeAttributeState::RadioButton))
+    if (!is_mutable() && !first_is_one_of(type_state(), TypeAttributeState::Checkbox, TypeAttributeState::RadioButton))
         return;
 
     // 2. Run element's input activation behavior, if any, and do nothing otherwise.
@@ -4019,7 +3965,7 @@ void HTMLInputElement::activation_behavior(DOM::Event const& event)
     // 4. Run the popover target attribute activation behavior given element and event's target.
     if (auto target = event.target()) {
         if (auto* target_node = as_if<DOM::Node>(*target))
-            PopoverTargetAttributes::popover_target_activation_behaviour(*this, *target_node);
+            DOM::RustFFI::rust_html_run_popover_target_attribute_activation_behavior(this, target_node);
     }
 }
 
@@ -4294,7 +4240,7 @@ HTMLInputElement::ValueAttributeMode HTMLInputElement::value_attribute_mode() co
 
 bool HTMLInputElement::is_focusable() const
 {
-    return m_type != TypeAttributeState::Hidden
+    return type_state() != TypeAttributeState::Hidden
         && enabled()
         && meets_focusable_area_rendering_requirements();
 }
@@ -4700,39 +4646,6 @@ bool HTMLInputElement::uses_button_layout() const
 
     return first_is_one_of(type_state(), TypeAttributeState::SubmitButton, TypeAttributeState::ResetButton,
         TypeAttributeState::Button, TypeAttributeState::Color, TypeAttributeState::FileUpload);
-}
-
-// https://drafts.csswg.org/css-ui/#devolvable
-bool HTMLInputElement::is_devolvable_widget() const
-{
-    switch (type_state()) {
-    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
-    // An input element whose type attribute is in the Text, Telephone, URL, or Email state, is a devolvable widget.
-    case TypeAttributeState::Text:
-    case TypeAttributeState::Telephone:
-    case TypeAttributeState::URL:
-    case TypeAttributeState::Email:
-    // An input element whose type attribute is in the Search state is a devolvable widget.
-    case TypeAttributeState::Search:
-    // An input element whose type attribute is in the Password state is a devolvable widget.
-    case TypeAttributeState::Password:
-    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-domain-specific-widgets
-    // An input element whose type attribute is in the Date state is a devolvable widget [...]
-    // An input element whose type attribute is in the Month state is a devolvable widget [...]
-    // An input element whose type attribute is in the Week state is a devolvable widget [...]
-    // An input element whose type attribute is in the Time state is a devolvable widget [...]
-    // An input element whose type attribute is in the Local Date and Time state is a devolvable widget [...]
-    // An input element whose type attribute is in the Number state is a devolvable widget [...]
-    case TypeAttributeState::Date:
-    case TypeAttributeState::Month:
-    case TypeAttributeState::Week:
-    case TypeAttributeState::Time:
-    case TypeAttributeState::LocalDateAndTime:
-    case TypeAttributeState::Number:
-        return true;
-    default:
-        return HTMLElement::is_devolvable_widget();
-    }
 }
 
 Optional<Utf16String> HTMLInputElement::selected_text_for_stringifier() const
