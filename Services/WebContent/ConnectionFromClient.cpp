@@ -1005,12 +1005,14 @@ void ConnectionFromClient::mouse_event_in_hosted_root(Web::PageId page_id, Web::
     enqueue_mouse_event(page_id, navigable_id, move(event));
 }
 
-// The compositor numbers every wheel step, so only the gesture of the steps decides whether they may become one.
+// The compositor numbers every wheel step, so the step number does not decide whether they may become one.
 static bool wheel_steps_are_of_one_gesture(Optional<Web::WheelGestureMark> const& first, Optional<Web::WheelGestureMark> const& second)
 {
     if (!first.has_value() || !second.has_value())
         return first.has_value() == second.has_value();
-    return first->gesture_id == second->gesture_id && first->lasts_until_fingers_lift == second->lasts_until_fingers_lift;
+    return first->gesture_id == second->gesture_id
+        && first->lasts_until_fingers_lift == second->lasts_until_fingers_lift
+        && first->left_to_ui == second->left_to_ui;
 }
 
 void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::MouseEvent event)
@@ -3412,7 +3414,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             caret_rect = page->page().enclosing_device_rect(*rect);
 
         if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-            if (text_control->selection_start_binding().has_value()) {
+            if (text_control->selection_applies()) {
                 auto value = text_control->relevant_value();
                 auto selection_start = text_control->selection_start();
                 auto selection_end = text_control->selection_end();

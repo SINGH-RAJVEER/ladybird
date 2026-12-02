@@ -39,6 +39,7 @@ use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
 use super::traversal::NodeFilterCall;
 use crate::html::close_watcher::CloseWatcherManagerField;
+use crate::html::text_control::SelectionSource;
 use crate::stage::MainThread;
 
 /// Whether a node a removing step runs for is the root of the subtree that is removed, laid out as C++'s
@@ -542,8 +543,15 @@ pub struct ElementStepHooks {
     pub clear_search_input_of_cancel_button: unsafe extern "C" fn(button: RawNodeRef) -> bool,
     /// See [`constraint_flags`].
     pub constraint_flags: unsafe extern "C" fn(element: RawNodeRef, wanted: u16) -> u16,
-    /// See [`set_input_value`].
-    pub set_input_value: unsafe extern "C" fn(exception: &mut HookException, input: RawNodeRef, value: usize) -> bool,
+    /// See [`input_step`].
+    pub input_step: unsafe extern "C" fn(input: RawNodeRef, step: InputStep, flag: bool) -> bool,
+    /// See [`text_area_step`].
+    pub text_area_step: unsafe extern "C" fn(text_area: RawNodeRef, step: TextAreaStep),
+    /// See [`text_control_step`].
+    pub text_control_step:
+        unsafe extern "C" fn(text_control: RawNodeRef, step: TextControlStep, flag: bool, source: SelectionSource),
+    /// See [`input_string`].
+    pub input_string: unsafe extern "C" fn(input: RawNodeRef, string: InputString, value: usize) -> usize,
     /// See [`before_stepping_by_user_interaction`].
     pub before_stepping_by_user_interaction: unsafe extern "C" fn(input: RawNodeRef, value: usize) -> bool,
     /// See [`form_step`].
@@ -599,6 +607,10 @@ pub struct ElementStepHooks {
     pub fire_cancel_event: unsafe extern "C" fn(dialog: RawNodeRef, cancelable: bool) -> bool,
     /// See [`is_editable_or_editing_host`].
     pub is_editable_or_editing_host: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`fire_an_untrusted_synthetic_click_event`].
+    pub fire_an_untrusted_synthetic_click_event: unsafe extern "C" fn(element: RawNodeRef),
+    /// See [`focus_step`].
+    pub focus_step: unsafe extern "C" fn(node: RawNodeRef, step: FocusStep, result: &mut RawNullableNodeRef) -> bool,
     /// See [`fullscreen_step`].
     pub fullscreen_step: unsafe extern "C" fn(node: RawNodeRef, step: FullscreenStep, flag: bool) -> bool,
     /// See [`fullscreen_node`].
@@ -701,6 +713,12 @@ fn insertion_hooks<I: Inserter>(main_thread: &mut MainThread<'_>) -> &'static In
 fn document_has_editing_history_or_deferred_style_change_event(document: NodeRef) -> bool {
     document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
         || document.document_core().may_have_deferred_style_change_event()
+}
+
+/// Whether `document` has an editing history.
+#[inline(always)]
+pub(crate) fn document_has_editing_history(document: NodeRef) -> bool {
+    document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
 }
 
 #[inline]
@@ -914,9 +932,9 @@ pub(crate) fn clear_search_input_of_cancel_button(main_thread: &mut MainThread<'
     unsafe { (hooks(main_thread).element_steps.clear_search_input_of_cancel_button)(button) }
 }
 
-/// What `element`, an input or textarea element, is suffering from, as the VALIDITY_* bits of
-/// html/constraint_validation.rs but for VALIDITY_CUSTOM_ERROR and the range and step bits of an input element, which
-/// C++ works out.
+/// Which of the VALIDITY_* bits of html/constraint_validation.rs in `wanted` `element`, an input element, is suffering
+/// from, among being missing in the Radio Button and File Upload states, a type mismatch, a pattern mismatch and bad
+/// input, which C++ works out.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
@@ -926,21 +944,136 @@ pub(crate) fn constraint_flags(main_thread: &mut MainThread<'_>, element: NodeRe
     unsafe { (hooks(main_thread).element_steps.constraint_flags)(element, wanted) }
 }
 
-/// Sets the value of `input`, an input element, to `value`, as the setter of its value IDL attribute does, but for
-/// forgetting the undo history. Answers false where that threw, whose exception `exception` then holds.
-/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+/// A step that C++ takes for an input element, whose user interface, selected files and radio button group C++ keeps,
+/// see [`input_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputStep {
+    /// Updates what shows the checkedness of the target, which just changed to the flag: its style, its accessibility
+    /// data and its painting.
+    CheckednessChanged,
+    /// Updates what shows the indeterminateness of the target, which just changed to the flag: its style, its
+    /// accessibility data and its painting.
+    IndeterminatenessChanged,
+    /// Empties the list of selected files of the target, where it has one.
+    EmptySelectedFiles,
+    /// Empties the list of selected files of the target, as setting its value to the empty string in the filename mode
+    /// does, and updates its shadow tree.
+    ClearSelectedFiles,
+    /// Has the target, whose value a script just set, show it: its text node, its selection and its shadow tree. The
+    /// flag says whether the value changed.
+    ShowValueSetByScript,
+    /// Has the target, whose value the reset or clear algorithm just set, show it, as for ShowValueSetByScript. The
+    /// flag says whether the value changed.
+    ShowResetValue,
+    /// Fires the input event that a change of the value of the target that the user made fires. The event is dispatched
+    /// synchronously, so this step runs script, which can change the value and the checkedness of the target again.
+    UserInteractionDidChangeValue,
+    /// Forgets the undo history of the target, a text control whose value a script sets.
+    ForgetUndoHistory,
+    /// Shows or hides the decorations of the text input of the target, which follow its relevant value.
+    UpdateTextInputDecorations,
+}
+
+/// Runs `step` for `input`, with `flag` as `step` says.
 ///
-/// Allocates and changes the shadow tree of `input`, and can run script through the events of its user interface.
+/// Allocates and changes the shadow tree of `input`. Runs no script, but for UserInteractionDidChangeValue, which runs
+/// script, so a caller must read the state of `input` again after it.
 #[inline]
-pub(crate) fn set_input_value(
+pub(crate) fn input_step(main_thread: &mut MainThread<'_>, input: NodeRef, step: InputStep, flag: bool) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.input_step)(input, step, flag) }
+}
+
+/// A step that C++ takes for a textarea element, whose user interface C++ keeps, see [`text_area_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAreaStep {
+    /// Has the target, whose API value changed, show it: its text node, its placeholder and its style.
+    ShowValue,
+    /// Has the target, whose value the reset algorithm just set, show it, as for ShowValue.
+    ShowResetValue,
+    /// Forgets the user edit of the target that no change event has committed yet.
+    ForgetUserEdit,
+    /// Forgets the undo history of the target, a text control whose value a script sets.
+    ForgetUndoHistory,
+}
+
+/// Runs `step` for `text_area`.
+///
+/// Allocates and changes the shadow tree of `text_area`. Runs no script.
+#[inline]
+pub(crate) fn text_area_step(main_thread: &mut MainThread<'_>, text_area: NodeRef, step: TextAreaStep) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.text_area_step)(text_area, step) }
+}
+
+/// A step that C++ takes for a text control, an input or textarea element, whose cursor, rendering and events C++
+/// keeps, see [`text_control_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextControlStep {
+    /// Scrolls the cursor of the target into view, which ends a reveal of it that an edit left pending.
+    ScrollCursorIntoView,
+    /// Responds to a change of the selection of the target that the source made: queues an element task to fire a
+    /// select event at the target where the flag says so, ends typing coalescence in the editing history, schedules a
+    /// selectionchange event, and repaints the target.
+    SelectionWasChanged,
+    /// Ends typing coalescence in the editing history of the node document of the target.
+    EndTypingCoalescence,
+    /// Restyles the target, whose directionality may have changed with its relevant value.
+    InvalidateStyleAfterDirectionalityChange,
+    /// Focuses the target without scrolling it into view.
+    FocusWithoutScrolling,
+}
+
+/// Runs `step` for `text_control`, with `flag` and `source` as `step` says.
+///
+/// Can run script for FocusWithoutScrolling, and allocates. The other steps run no script, and leave the tree as it is.
+#[inline]
+pub(crate) fn text_control_step(
     main_thread: &mut MainThread<'_>,
-    exception: &mut HookException,
+    text_control: NodeRef,
+    step: TextControlStep,
+    flag: bool,
+    source: SelectionSource,
+) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.text_control_step)(text_control, step, flag, source) }
+}
+
+/// A string that C++ works out for an input element, see [`input_string`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputString {
+    /// The result of running update a color well control color for the target, given the value.
+    /// https://html.spec.whatwg.org/multipage/input.html#update-a-color-well-control-color
+    UpdateColorWellControlColor,
+    /// The value of the target in the filename mode: "C:\fakepath\" followed by the name of the first selected file,
+    /// or the empty string where it has none.
+    /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value-filename
+    Filename,
+}
+
+/// The string `string` of `input`, given `value`.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn input_string(
+    main_thread: &mut MainThread<'_>,
     input: NodeRef,
+    string: InputString,
     value: ak::Utf16String,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live element, the slot of the exception, and one
-    //         reference to the string.
-    unsafe { (hooks(main_thread).element_steps.set_input_value)(exception, input, value.into_raw()) }
+) -> ak::Utf16String {
+    // SAFETY: The callback is called on the main thread with a live element and one reference to the string, and
+    //         passes one reference to the string it returns to the caller.
+    unsafe {
+        ak::Utf16String::from_raw_owned((hooks(main_thread).element_steps.input_string)(
+            input,
+            string,
+            value.into_raw(),
+        ))
+    }
 }
 
 /// Fires a cancelable beforeinput event at `input`, an input element whose value the user steps to `value`, and answers
@@ -982,8 +1115,6 @@ pub enum FormStep {
     IsSandboxedForms,
     /// Answers whether the target, a default button, has activation behavior.
     HasActivationBehavior,
-    /// Runs the click() steps of the target, a default button.
-    Click,
     /// Restyles the target, whose :default state was the flag, as it may have changed.
     InvalidateStyleAfterDefaultStateChange,
     /// Answers the checkedness of the target, an input element.
@@ -1264,9 +1395,6 @@ pub(crate) fn fire_command_event(
 pub enum PopoverStep {
     /// Sets the implicit anchor element of the element to the node, or to null.
     SetImplicitAnchorElement,
-    /// Runs the popover focusing steps given the element.
-    /// https://html.spec.whatwg.org/multipage/popover.html#popover-focusing-steps
-    RunPopoverFocusingSteps,
     /// Answers the focused area of the element, a document, or null.
     /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     FocusedArea,
@@ -1375,6 +1503,54 @@ pub(crate) fn fire_cancel_event(main_thread: &mut MainThread<'_>, dialog: NodeRe
 pub(crate) fn is_editable_or_editing_host(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.is_editable_or_editing_host)(element) }
+}
+
+/// Fires a synthetic pointer event named click at `element`, with the not trusted flag set.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
+///
+/// Can run script, allocate and change the tree.
+#[inline]
+pub(crate) fn fire_an_untrusted_synthetic_click_event(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.fire_an_untrusted_synthetic_click_event)(element) }
+}
+
+/// A step that C++ takes for the focus algorithms in Rust, see [`focus_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusStep {
+    /// Answers whether the node, an element, is focusable, as DOM::Node::is_focusable() works it out from its kind,
+    /// its attributes and its rendering.
+    IsFocusable,
+    /// Answers whether the viewport of the node, a document, is a focusable area: whether the document has a browsing
+    /// context and is not inert.
+    HasFocusableViewport,
+    /// Answers whether the allow focus steps given the node, a document, return true.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#allow-focus-steps
+    AllowFocus,
+    /// Answers whether the node, a navigable container, meets the rendering requirements of a focusable area and has a
+    /// content navigable, and gives the focusable area that stands for that navigable: its active document, or null,
+    /// where the navigable is in this process, and the container otherwise.
+    ContentNavigableFocusableArea,
+    /// Gives the currently focused area of the top-level traversable of the node, a document, or the area that would
+    /// be focused with system focus, or null.
+    CurrentlyFocusedAreaOfFocusRoot,
+    /// Takes steps 7 to 10 of the dialog focusing steps, which the popover focusing steps share, given the node as
+    /// control: empties the autofocus candidates of its top-level traversable's active document, where that has the
+    /// same origin, and sets its autofocus processed flag.
+    /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
+    ClearAutofocusCandidatesOfTopDocument,
+}
+
+/// Runs `step` for `node`, and answers what the step answers and the node it gives, or none.
+///
+/// Allocates and updates the style where the step is IsFocusable. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn focus_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: FocusStep) -> (bool, Option<NodeRef>) {
+    let mut result = NullableNodeRef::from(None);
+    // SAFETY: The callback is called on the main thread with a live node.
+    let answer = unsafe { (hooks(main_thread).element_steps.focus_step)(node, step, &mut result) };
+    (answer, result.into())
 }
 
 /// A step that C++ takes for the fullscreen algorithms in Rust, see [`fullscreen_step`].
@@ -1511,17 +1687,13 @@ pub enum DialogStep {
     /// Has the style engine restyle the element, whose open attribute was set where the flag is true, and removed
     /// otherwise, and the elements whose style depends on it.
     OpenStateChanged,
-    /// Runs the dialog focusing steps given the element.
-    /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
-    RunDialogFocusingSteps,
     /// Queues an element task on the user interaction task source given the element to fire an event named close at it.
     QueueCloseEventTask,
 }
 
 /// Runs `step` for `dialog`, a dialog element, with `flag`.
 ///
-/// Can run script, allocate and change the tree where the step runs the focusing steps. The other steps run no script
-/// and leave the tree as it is.
+/// Can allocate. Runs no script, and leaves the tree as it is.
 #[inline]
 pub(crate) fn dialog_step(main_thread: &mut MainThread<'_>, dialog: NodeRef, step: DialogStep, flag: bool) {
     // SAFETY: The callback is called on the main thread with a live element.
@@ -2065,7 +2237,8 @@ pub(crate) fn event_handler_content_attribute_changed(
 }
 
 /// The local names of the HTML elements that Rust creates through [`create_html_element`]: those that the methods of
-/// tables, table sections and rows create, and the option elements that an HTMLOptionsCollection appends.
+/// tables, table sections and rows create, the option elements that an HTMLOptionsCollection appends, and the br
+/// elements of a rendered text fragment.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreatedElementName {
@@ -2076,6 +2249,7 @@ pub enum CreatedElementName {
     Tr,
     Td,
     Option,
+    Br,
 }
 
 /// The result of creating an element given the node document `document`, the local name `name` and the HTML namespace,

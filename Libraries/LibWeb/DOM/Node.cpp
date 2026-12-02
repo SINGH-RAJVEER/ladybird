@@ -3653,6 +3653,8 @@ public:
                 return HTML::TagNames::td;
             case RustFFI::CreatedElementName::Option:
                 return HTML::TagNames::option;
+            case RustFFI::CreatedElementName::Br:
+                return HTML::TagNames::br;
             }
             VERIFY_NOT_REACHED();
         }();
@@ -3827,36 +3829,37 @@ public:
             if ((wanted & flag) && suffering())
                 flags |= flag;
         };
-        if (auto* input = as_if<HTML::HTMLInputElement>(*element)) {
-            add(RustFFI::VALIDITY_VALUE_MISSING, [&] { return input->suffering_from_being_missing(); });
-            add(RustFFI::VALIDITY_TYPE_MISMATCH, [&] { return input->suffering_from_a_type_mismatch(); });
-            add(RustFFI::VALIDITY_PATTERN_MISMATCH, [&] { return input->suffering_from_a_pattern_mismatch(); });
-            add(RustFFI::VALIDITY_TOO_LONG, [&] { return input->suffering_from_being_too_long(); });
-            add(RustFFI::VALIDITY_TOO_SHORT, [&] { return input->suffering_from_being_too_short(); });
-            add(RustFFI::VALIDITY_BAD_INPUT, [&] { return input->suffering_from_bad_input(); });
-            return flags;
-        }
-        auto& text_area = as<HTML::HTMLTextAreaElement>(*element);
-        add(RustFFI::VALIDITY_VALUE_MISSING, [&] { return text_area.suffering_from_being_missing(); });
-        add(RustFFI::VALIDITY_TOO_LONG, [&] { return text_area.suffering_from_being_too_long(); });
-        add(RustFFI::VALIDITY_TOO_SHORT, [&] { return text_area.suffering_from_being_too_short(); });
+        auto& input = as<HTML::HTMLInputElement>(*element);
+        add(RustFFI::VALIDITY_VALUE_MISSING, [&] { return input.suffering_from_being_missing(); });
+        add(RustFFI::VALIDITY_TYPE_MISMATCH, [&] { return input.suffering_from_a_type_mismatch(); });
+        add(RustFFI::VALIDITY_PATTERN_MISMATCH, [&] { return input.suffering_from_a_pattern_mismatch(); });
+        add(RustFFI::VALIDITY_BAD_INPUT, [&] { return input.suffering_from_bad_input(); });
         return flags;
     }
 
-    static bool set_input_value(RustFFI::HookException* exception, Node* input, size_t value)
+    static bool input_step(Node* input, RustFFI::InputStep step, bool flag)
     {
-        auto string = Utf16String::from_raw(value);
-        auto result = as<HTML::HTMLInputElement>(*input).set_value(string.utf16_view());
-        if (result.is_error()) {
-            store_hook_exception(*exception, result.release_error());
-            return false;
-        }
-        return true;
+        return as<HTML::HTMLInputElement>(*input).run_input_step(step, flag);
+    }
+
+    static void text_area_step(Node* text_area, RustFFI::TextAreaStep step)
+    {
+        as<HTML::HTMLTextAreaElement>(*text_area).run_text_area_step(step);
+    }
+
+    static void text_control_step(Node* text_control, RustFFI::TextControlStep step, bool flag, RustFFI::SelectionSource source)
+    {
+        as<HTML::FormAssociatedTextControlElement>(*text_control).run_text_control_step(step, flag, static_cast<HTML::SelectionSource>(source));
+    }
+
+    static size_t input_string(Node* input, RustFFI::InputString string, size_t value)
+    {
+        return as<HTML::HTMLInputElement>(*input).input_string(string, Utf16String::adopt_raw(value)).into_raw();
     }
 
     static bool before_stepping_by_user_interaction(Node* input, size_t value)
     {
-        return as<HTML::HTMLInputElement>(*input).before_stepping_by_user_interaction(Utf16String::from_raw(value));
+        return as<HTML::HTMLInputElement>(*input).before_stepping_by_user_interaction(Utf16String::adopt_raw(value));
     }
 
     static bool form_step(Node* target, RustFFI::FormStep step, Node* other, bool flag)
@@ -3891,9 +3894,6 @@ public:
             return has_flag(as<Document>(*target).active_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedForms);
         case RustFFI::FormStep::HasActivationBehavior:
             return target->has_activation_behavior();
-        case RustFFI::FormStep::Click:
-            as<HTML::HTMLElement>(*target).click();
-            return false;
         case RustFFI::FormStep::InvalidateStyleAfterDefaultStateChange:
             CSS::Invalidation::invalidate_style_after_default_state_change(as<Element>(*target), flag);
             return false;
@@ -3972,7 +3972,7 @@ public:
 
     static bool fire_command_event(Node* target, Node* source, size_t raw_command)
     {
-        auto command = Utf16String::from_raw(raw_command);
+        auto command = Utf16String::adopt_raw(raw_command);
         auto& source_element = as<Element>(*source);
         auto event = HTML::create_command_event(HTML::relevant_realm(source_element), HTML::EventNames::command, { .cancelable = true }, source_element, command);
         return target->dispatch_event(event);
@@ -3983,9 +3983,6 @@ public:
         switch (step) {
         case RustFFI::PopoverStep::SetImplicitAnchorElement:
             as<Element>(*node).set_implicit_anchor_element(as_if<Element>(argument));
-            return nullptr;
-        case RustFFI::PopoverStep::RunPopoverFocusingSteps:
-            HTML::run_popover_focusing_steps(as<HTML::HTMLElement>(*node));
             return nullptr;
         case RustFFI::PopoverStep::FocusedArea:
             return as<Document>(*node).focused_area().ptr();
@@ -4076,6 +4073,19 @@ public:
         return as<Element>(*element).is_editable_or_editing_host();
     }
 
+    static void fire_an_untrusted_synthetic_click_event(Node* element)
+    {
+        HTML::HTMLElement::fire_a_synthetic_pointer_event(HTML::EventNames::click, as<Element>(*element), HTML::HTMLElement::NotTrusted::Yes);
+    }
+
+    static bool focus_step(Node* node, RustFFI::FocusStep step, Node** result)
+    {
+        GC::Ptr<Node> node_result;
+        auto answer = HTML::run_focus_step(*node, step, node_result);
+        *result = node_result.ptr();
+        return answer;
+    }
+
     static bool fullscreen_step(Node* node, RustFFI::FullscreenStep step, bool flag)
     {
         switch (step) {
@@ -4154,9 +4164,6 @@ public:
             return;
         case RustFFI::DialogStep::OpenStateChanged:
             CSS::Invalidation::invalidate_style_after_open_state_change(element, flag);
-            return;
-        case RustFFI::DialogStep::RunDialogFocusingSteps:
-            HTML::run_dialog_focusing_steps(element);
             return;
         case RustFFI::DialogStep::QueueCloseEventTask:
             element.queue_an_element_task(HTML::Task::Source::UserInteraction, GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& self) {
@@ -4567,7 +4574,10 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .is_fully_active = RustDOMHooks::is_fully_active,
         .clear_search_input_of_cancel_button = RustDOMHooks::clear_search_input_of_cancel_button,
         .constraint_flags = RustDOMHooks::constraint_flags,
-        .set_input_value = RustDOMHooks::set_input_value,
+        .input_step = RustDOMHooks::input_step,
+        .text_area_step = RustDOMHooks::text_area_step,
+        .text_control_step = RustDOMHooks::text_control_step,
+        .input_string = RustDOMHooks::input_string,
         .before_stepping_by_user_interaction = RustDOMHooks::before_stepping_by_user_interaction,
         .form_step = RustDOMHooks::form_step,
         .form_string = RustDOMHooks::form_string,
@@ -4586,6 +4596,8 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .window_step = RustDOMHooks::window_step,
         .fire_cancel_event = RustDOMHooks::fire_cancel_event,
         .is_editable_or_editing_host = RustDOMHooks::is_editable_or_editing_host,
+        .fire_an_untrusted_synthetic_click_event = RustDOMHooks::fire_an_untrusted_synthetic_click_event,
+        .focus_step = RustDOMHooks::focus_step,
         .fullscreen_step = RustDOMHooks::fullscreen_step,
         .fullscreen_node = RustDOMHooks::fullscreen_node,
         .dialog_step = RustDOMHooks::dialog_step,
